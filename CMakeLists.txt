@@ -11,6 +11,7 @@ find_package(CUDAToolkit REQUIRED)
 add_library(mini_llama_core
   src/tensor.cpp
   src/network.cpp
+  src/cuda_context.cpp
   src/transformer_block.cpp
   src/gemm_cuda.cu
   src/residual_add_cuda.cu
