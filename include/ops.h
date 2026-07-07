@@ -1,14 +1,231 @@
 #pragma once
+
 #include "tensor.h"
 
-struct QKV { Tensor q; Tensor k; Tensor v; };
-struct AddRmsNormResult { Tensor norm; Tensor residual; };
+/**
+ * @brief Attention 中拆分后的 Q、K、V。
+ *
+ * 当前常见布局可理解为：
+ *
+ * q: [B, num_heads, T, head_dim]
+ * k: [B, num_heads, T, head_dim]
+ * v: [B, num_heads, T, head_dim]
+ *
+ * 其中：
+ * B         : batch size
+ * T         : sequence length
+ * num_heads : attention head 数量
+ * head_dim  : 每个 head 的维度
+ */
+struct QKV {
+    Tensor q;
+    Tensor k;
+    Tensor v;
+};
 
+/**
+ * @brief Add + RMSNorm 融合算子的输出。
+ *
+ * Transformer 中常见模式：
+ *
+ * residual = input + branch_output
+ * norm = RMSNorm(residual)
+ *
+ * 融合后一次 kernel 同时返回：
+ *
+ * - residual：残差相加后的结果
+ * - norm：供下一子层使用的归一化结果
+ */
+struct AddRmsNormResult {
+    Tensor norm;
+    Tensor residual;
+};
+
+/**
+ * @brief 两个 CUDA Tensor 做逐元素相加。
+ *
+ * a, b 的 shape 必须一致。
+ *
+ * @return a + b。
+ */
 Tensor residual_add_cuda_forward(const Tensor& a, const Tensor& b);
-Tensor rmsnorm_cuda_forward(const Tensor& input, const Tensor& weight, float eps);
-AddRmsNormResult add_rmsnorm_fused_cuda_forward(const Tensor& input, const Tensor& residual, const Tensor& weight, float eps);
+
+/**
+ * @brief RMSNorm 前向计算。
+ *
+ * 对于最后一个维度 H：
+ *
+ * rms = sqrt(mean(x^2) + eps)
+ * y = x / rms * weight
+ *
+ * @param input  输入 Tensor，通常 shape 为 [B, T, H]。
+ * @param weight RMSNorm 缩放参数，通常 shape 为 [H]。
+ * @param eps    防止除零的数值稳定项。
+ * @return RMSNorm 输出。
+ */
+Tensor rmsnorm_cuda_forward(
+    const Tensor& input,
+    const Tensor& weight,
+    float eps);
+
+/**
+ * @brief 融合执行 residual add 与 RMSNorm。
+ *
+ * 等价于：
+ *
+ * residual = input + residual
+ * norm = RMSNorm(residual, weight, eps)
+ *
+ * 之所以融合，是为了减少：
+ *
+ * - 一次 kernel launch
+ * - residual 中间结果的一次额外读写
+ *
+ * @param input    当前分支输出。
+ * @param residual 原始残差分支。
+ * @param weight   RMSNorm 权重。
+ * @param eps      RMSNorm 数值稳定项。
+ * @return 同时返回 norm 和 residual。
+ */
+AddRmsNormResult add_rmsnorm_fused_cuda_forward(
+    const Tensor& input,
+    const Tensor& residual,
+    const Tensor& weight,
+    float eps);
+
+/**
+ * @brief 矩阵乘法。
+ *
+ * 数学形式：
+ *
+ * C[M, N] = A[M, K] * B[K, N]
+ *
+ * 当前实现内部通过 cuBLAS 完成。
+ *
+ * @param a 左矩阵，shape 为 [M, K]。
+ * @param b 右矩阵，shape 为 [K, N]。
+ * @return 输出矩阵，shape 为 [M, N]。
+ */
 Tensor gemm_cuda_forward(const Tensor& a, const Tensor& b);
-QKV attn_layout_transform_cuda_forward(const Tensor& packed_qkv, int B, int T, int num_heads, int head_dim);
-void rope_qk_cuda_inplace(Tensor& q, Tensor& k, int B, int T, int num_heads, int head_dim);
-Tensor flash_attention_prefill_cuda_forward(const Tensor& q, const Tensor& k, const Tensor& v, int B, int T, int num_heads, int head_dim);
-Tensor swiglu_cuda_forward(const Tensor& gate, const Tensor& up);
+
+/**
+ * @brief 将 packed QKV 拆分并转换为 attention 所需布局。
+ *
+ * 输入通常来自 QKV Projection：
+ *
+ * packed_qkv: [B * T, 3 * H]
+ *
+ * 输出转换为：
+ *
+ * q: [B, num_heads, T, head_dim]
+ * k: [B, num_heads, T, head_dim]
+ * v: [B, num_heads, T, head_dim]
+ *
+ * 当前版本是标准 MHA。
+ * 后续升级 GQA 时，需要把 K/V 的 head 数单独改成 num_kv_heads。
+ *
+ * @param packed_qkv Q/K/V 拼接后的投影输出。
+ * @param B batch size。
+ * @param T sequence length。
+ * @param num_heads attention head 数。
+ * @param head_dim 每个 head 的维度。
+ * @return 拆分后的 QKV。
+ */
+QKV attn_layout_transform_cuda_forward(
+    const Tensor& packed_qkv,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
+/**
+ * @brief 使用预构建 RoPE cache，原地对 Q、K 应用位置编码。
+ *
+ * 当前 Q/K 布局固定为 BHSD：
+ *
+ * q/k[b, h, t, d]
+ *   -> ((b * heads + h) * T + t) * head_dim + d
+ *
+ * cos_cache / sin_cache 的 shape 为：
+ *
+ * [max_seq_len, rotary_dim / 2]
+ *
+ * kernel 内只读取 cache，不再计算 powf/cosf/sinf。
+ * Q 和 K 会在同一个 fused kernel 中完成旋转。
+ *
+ * @param q Q Tensor，shape 为 [B, num_q_heads, T, head_dim]，会被原地修改。
+ * @param k K Tensor，shape 为 [B, num_kv_heads, T, head_dim]，会被原地修改。
+ * @param cos_cache 预构建 cos 表，shape 为 [max_seq_len, rotary_dim / 2]。
+ * @param sin_cache 预构建 sin 表，shape 为 [max_seq_len, rotary_dim / 2]。
+ * @param B batch size。
+ * @param T sequence length。
+ * @param num_q_heads Q head 数，当前 MHA 下等于 num_kv_heads。
+ * @param num_kv_heads K/V head 数，为后续 GQA 预留。
+ * @param head_dim 每个 head 的完整维度。
+ * @param rotary_dim 实际参与 RoPE 的前 rotary_dim 个维度。
+ * @param position_offset decode 阶段的起始位置偏移；prefill 默认为 0。
+ */
+void rope_qk_cuda_inplace(
+    Tensor& q,
+    Tensor& k,
+    const Tensor& cos_cache,
+    const Tensor& sin_cache,
+    int B,
+    int T,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    int position_offset = 0);
+
+/**
+ * @brief 朴素 causal attention baseline。
+ *
+ * 当前版本的计算逻辑：
+ *
+ * score(q, k) = q * k / sqrt(head_dim)
+ * score 中未来 token 的位置被 causal mask 屏蔽
+ * prob = softmax(score)
+ * out = prob * v
+ *
+ * 当前实现属于 correctness-first baseline，
+ * 不是 tiled / online softmax 风格的 FlashAttention。
+ *
+ * @param q Q，shape 通常为 [B, num_heads, T, head_dim]。
+ * @param k K，shape 通常为 [B, num_heads, T, head_dim]。
+ * @param v V，shape 通常为 [B, num_heads, T, head_dim]。
+ * @return attention 输出，shape 通常为 [B, T, H] 或等价布局。
+ */
+Tensor causal_attention_naive_cuda_forward(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
+/**
+ * @brief SwiGLU 激活函数。
+ *
+ * 数学形式：
+ *
+ * output = SiLU(gate) * up
+ *
+ * 其中：
+ *
+ * SiLU(x) = x / (1 + exp(-x))
+ *
+ * LLaMA-style MLP 常见结构：
+ *
+ * gate = x * W_gate
+ * up   = x * W_up
+ * out  = SwiGLU(gate, up)
+ *
+ * @param gate gate projection 输出。
+ * @param up   up projection 输出。
+ * @return SwiGLU 输出。
+ */
+Tensor swiglu_cuda_forward(
+    const Tensor& gate,
+    const Tensor& up);
