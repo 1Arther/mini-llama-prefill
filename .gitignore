@@ -4,3 +4,6 @@ artifacts/
 __pycache__/
 *.o
 *.ncu-rep
+build-a40/
+*.log
+*.txt
