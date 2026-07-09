@@ -12,7 +12,7 @@ namespace {
 
 /**
  * @brief 历史 correctness-first fallback。
- *
+ * Q/K/V: [B, Hn, T, D]    # BHSD
  * 这个 kernel 保留给极端 shape 使用，例如 head_dim 超过当前 optimized
  * kernel 支持范围时。默认路径已经不走它。
  *
@@ -67,6 +67,7 @@ __global__ void attention_naive_fallback_kernel(
   reduce[tid] = local_max;
   __syncthreads();
 
+  //block级归并
   for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
     if (tid < stride) {
       reduce[tid] = fmaxf(reduce[tid], reduce[tid + stride]);
@@ -133,6 +134,7 @@ __global__ void attention_naive_fallback_kernel(
  * 每轮加载 BLOCK_N 个 K/V token。对完全位于 query tile 右侧的
  * K/V tile 直接 break，实现 causal tile skipping。
  *
+ * Q[b,h,qpos,:] · K[b,h,key,:]
  * USE_FLOAT4=true 时，Q/K/V 从 global memory 以 float4 向量化加载到
  * shared memory；否则走 scalar load。两条路径共享同一套 online
  * softmax 数学逻辑。
