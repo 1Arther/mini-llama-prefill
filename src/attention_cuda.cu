@@ -570,6 +570,209 @@ __global__ void attention_row_online_d128_kernel(
   }
 }
 
+
+/**
+ * @brief D=128 warp-tiled online-softmax candidate。
+ *
+ * block 内固定 4 个 warp：
+ *
+ *   warp 0 -> query row 0
+ *   warp 1 -> query row 1
+ *   warp 2 -> query row 2
+ *   warp 3 -> query row 3
+ *
+ * 每个 lane 负责 4 个 head_dim 维度：
+ *
+ *   d0 = lane
+ *   d1 = lane + 32
+ *   d2 = lane + 64
+ *   d3 = lane + 96
+ *
+ * K/V 以 BLOCK_N tile 放入 shared memory，供 4 个 query warp 复用。
+ * 每个 lane 用寄存器维护 4 个 accumulator，不使用 shared acc[128]
+ * 作为主 accumulator。
+ */
+template<int BLOCK_M, int BLOCK_N>
+__global__ void attention_warp_tiled_d128_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int B,
+    int T,
+    int Hn,
+    float scale) {
+
+  constexpr int D = 128;
+  constexpr int THREADS = 128;
+  constexpr unsigned FULL_MASK = 0xffffffffu;
+
+  const int tid = threadIdx.x;
+  const int warp_id = tid / 32;
+  const int lane = tid % 32;
+  const int q_block = blockIdx.x;
+  const int h = blockIdx.y;
+  const int b = blockIdx.z;
+  const int qi = warp_id;
+  const int qpos = q_block * BLOCK_M + qi;
+
+  __shared__ float k_smem[BLOCK_N][D + 1];
+  __shared__ float v_smem[BLOCK_N][D + 1];
+  __shared__ float score_smem[BLOCK_M][BLOCK_N];
+
+  const float* q_base = q + (b * Hn + h) * T * D;
+  const float* k_base = k + (b * Hn + h) * T * D;
+  const float* v_base = v + (b * Hn + h) * T * D;
+
+  const bool valid_q = qpos < T;
+
+  const int d0 = lane;
+  const int d1 = lane + 32;
+  const int d2 = lane + 64;
+  const int d3 = lane + 96;
+
+  const float q0 = valid_q ? q_base[qpos * D + d0] : 0.0f;
+  const float q1 = valid_q ? q_base[qpos * D + d1] : 0.0f;
+  const float q2 = valid_q ? q_base[qpos * D + d2] : 0.0f;
+  const float q3 = valid_q ? q_base[qpos * D + d3] : 0.0f;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+  float m = -CUDART_INF_F;
+  float l = 0.0f;
+
+  for (int k_start = 0; k_start < T; k_start += BLOCK_N) {
+    for (int idx = tid; idx < BLOCK_N * D; idx += THREADS) {
+      const int kj = idx / D;
+      const int d = idx % D;
+      const int key = k_start + kj;
+
+      if (key < T) {
+        k_smem[kj][d] = k_base[key * D + d];
+        v_smem[kj][d] = v_base[key * D + d];
+      } else {
+        k_smem[kj][d] = 0.0f;
+        v_smem[kj][d] = 0.0f;
+      }
+    }
+
+    __syncthreads();
+
+    if (qi < BLOCK_M) {
+      for (int kj = 0; kj < BLOCK_N; ++kj) {
+        const int key = k_start + kj;
+        float score = -CUDART_INF_F;
+
+        if (valid_q && key < T && key <= qpos) {
+          float partial =
+              q0 * k_smem[kj][d0] +
+              q1 * k_smem[kj][d1] +
+              q2 * k_smem[kj][d2] +
+              q3 * k_smem[kj][d3];
+
+          #pragma unroll
+          for (int offset = 16; offset > 0; offset >>= 1) {
+            partial += __shfl_down_sync(FULL_MASK, partial, offset);
+          }
+
+          score = __shfl_sync(FULL_MASK, partial, 0) * scale;
+        }
+
+        if (lane == 0) {
+          score_smem[qi][kj] = score;
+        }
+      }
+    }
+
+    __syncthreads();
+
+    if (qi < BLOCK_M && valid_q) {
+      float tile_max = -CUDART_INF_F;
+      #pragma unroll
+      for (int kj = 0; kj < BLOCK_N; ++kj) {
+        tile_max = fmaxf(tile_max, score_smem[qi][kj]);
+      }
+
+      const float m_new = fmaxf(m, tile_max);
+      const float alpha = (m == -CUDART_INF_F) ? 0.0f : expf(m - m_new);
+
+      float tile_sum = 0.0f;
+      float tile_acc0 = 0.0f;
+      float tile_acc1 = 0.0f;
+      float tile_acc2 = 0.0f;
+      float tile_acc3 = 0.0f;
+
+      #pragma unroll
+      for (int kj = 0; kj < BLOCK_N; ++kj) {
+        const float score = score_smem[qi][kj];
+        float prob = 0.0f;
+        if (score != -CUDART_INF_F) {
+          prob = expf(score - m_new);
+        }
+
+        tile_sum += prob;
+        tile_acc0 += prob * v_smem[kj][d0];
+        tile_acc1 += prob * v_smem[kj][d1];
+        tile_acc2 += prob * v_smem[kj][d2];
+        tile_acc3 += prob * v_smem[kj][d3];
+      }
+
+      acc0 = acc0 * alpha + tile_acc0;
+      acc1 = acc1 * alpha + tile_acc1;
+      acc2 = acc2 * alpha + tile_acc2;
+      acc3 = acc3 * alpha + tile_acc3;
+      l = l * alpha + tile_sum;
+      m = m_new;
+    }
+
+    __syncthreads();
+  }
+
+  if (valid_q) {
+    const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+    const int out_base = (b * T + qpos) * (Hn * D) + h * D;
+    out[out_base + d0] = acc0 * inv_l;
+    out[out_base + d1] = acc1 * inv_l;
+    out[out_base + d2] = acc2 * inv_l;
+    out[out_base + d3] = acc3 * inv_l;
+  }
+}
+
+void launch_warp_tiled_d128_candidate(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int Hn,
+    int D) {
+
+  if (D != 128) {
+    throw std::runtime_error("warp_tiled_d128 candidate requires head_dim == 128");
+  }
+
+  constexpr int BLOCK_M = 4;
+  constexpr int BLOCK_N = 32;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+  dim3 grid((T + BLOCK_M - 1) / BLOCK_M, Hn, B);
+  dim3 block(128);
+
+  attention_warp_tiled_d128_kernel<BLOCK_M, BLOCK_N>
+      <<<grid, block>>>(
+          q.data(),
+          k.data(),
+          v.data(),
+          out.data(),
+          B,
+          T,
+          Hn,
+          scale);
+}
+
 bool is_aligned_16(const float* ptr) {
   return reinterpret_cast<std::uintptr_t>(ptr) % alignof(float4) == 0;
 }
@@ -699,13 +902,36 @@ void dispatch_tiled_online_attention(
    * - D=128 已有 row-online candidate，但实测慢于 naive，默认回退；
    * - 未验证或 D>64 的 shape 回退到 naive fallback，保证正确性优先。
    */
+  if (D == 128) {
+    if (T >= 128 || Hn >= 8) {
+      log_attention_dispatch("warp_tiled_d128");
+      launch_warp_tiled_d128_candidate(q, k, v, out, B, T, Hn, D);
+    } else {
+      log_attention_dispatch("naive_fallback");
+      launch_naive_fallback(q, k, v, out, B, T, Hn, D);
+    }
+    return;
+  }
+
   if (T < 64 || D > 64) {
     log_attention_dispatch("naive_fallback");
     launch_naive_fallback(q, k, v, out, B, T, Hn, D);
     return;
   }
 
-  if (T >= 512 && D <= 64) {
+  /**
+   * A40 v5 sweep 结果：
+   *
+   * - heads=4,D=64: 64<=T<256 走 BM4，T>=256 走 BM8 更稳。
+   * - heads=8,D=64: 64<=T<128 走 BM4，128<=T<512 走 BM8，
+   *   T>=512 走 BM16 更快。
+   *
+   * 因此只按少量区间调度，避免为每个单独 T 写硬编码。
+   */
+  const bool prefer_bm16 = (Hn >= 8 && T >= 512);
+  const bool prefer_bm8 = (T >= 256) || (Hn >= 8 && T >= 128);
+
+  if (prefer_bm16) {
     if (use_float4) {
       log_attention_dispatch("tiled_bm16_d64_float4");
       launch_tiled_online<16, 64, true>(q, k, v, out, B, T, Hn, D);
@@ -713,7 +939,7 @@ void dispatch_tiled_online_attention(
       log_attention_dispatch("tiled_bm16_d64_scalar");
       launch_tiled_online<16, 64, false>(q, k, v, out, B, T, Hn, D);
     }
-  } else if (T >= 128 && D <= 64) {
+  } else if (prefer_bm8) {
     if (use_float4) {
       log_attention_dispatch("tiled_bm8_d64_float4");
       launch_tiled_online<8, 128, true>(q, k, v, out, B, T, Hn, D);
@@ -893,6 +1119,24 @@ void causal_attention_row_online_d128_cuda_forward_out(
     throw std::runtime_error("row_online_d128 wrapper requires head_dim == 128");
   }
   launch_row_online_d128_candidate(q, k, v, out, B, T, num_heads, head_dim);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+
+void causal_attention_warp_tiled_d128_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim) {
+  validate_attention_out(q, k, v, out);
+  if (head_dim != 128) {
+    throw std::runtime_error("warp_tiled_d128 wrapper requires head_dim == 128");
+  }
+  launch_warp_tiled_d128_candidate(q, k, v, out, B, T, num_heads, head_dim);
   CHECK_CUDA(cudaGetLastError());
 }
 

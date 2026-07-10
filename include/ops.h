@@ -277,6 +277,20 @@ void causal_attention_row_online_d128_cuda_forward_out(
     int num_heads,
     int head_dim);
 
+
+/**
+ * @brief benchmark 专用：D=128 warp-tiled candidate，要求 head_dim == 128。
+ */
+void causal_attention_warp_tiled_d128_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
 /**
  * @brief SwiGLU 激活函数。
  *

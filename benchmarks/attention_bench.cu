@@ -288,7 +288,7 @@ int main(int argc, char** argv) {
     const std::vector<float> ref_host = ref.to_host();
 
     std::vector<BenchResult> results;
-    results.reserve(7);
+    results.reserve(8);
 
     BenchResult naive = bench_kernel(
         "naive_fallback",
@@ -364,8 +364,19 @@ int main(int argc, char** argv) {
           ref_host,
           cfg,
           naive_ms));
+      results.push_back(bench_kernel(
+          "warp_tiled_d128",
+          causal_attention_warp_tiled_d128_cuda_forward_out,
+          q,
+          k,
+          v,
+          out,
+          ref_host,
+          cfg,
+          naive_ms));
     } else {
       results.push_back(unsupported("row_online_d128"));
+      results.push_back(unsupported("warp_tiled_d128"));
     }
 
     for (const BenchResult& result : results) {
