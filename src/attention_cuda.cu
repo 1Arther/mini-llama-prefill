@@ -7,6 +7,9 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
 
 namespace {
 
@@ -571,6 +574,17 @@ bool is_aligned_16(const float* ptr) {
   return reinterpret_cast<std::uintptr_t>(ptr) % alignof(float4) == 0;
 }
 
+bool should_log_attention_dispatch() {
+  const char* value = std::getenv("MINI_LLAMA_LOG_ATTENTION_DISPATCH");
+  return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+void log_attention_dispatch(const char* name) {
+  if (should_log_attention_dispatch()) {
+    std::cerr << "attention dispatch: " << name << "\n";
+  }
+}
+
 
 void launch_naive_fallback(
     const Tensor& q,
@@ -686,26 +700,33 @@ void dispatch_tiled_online_attention(
    * - 未验证或 D>64 的 shape 回退到 naive fallback，保证正确性优先。
    */
   if (T < 64 || D > 64) {
+    log_attention_dispatch("naive_fallback");
     launch_naive_fallback(q, k, v, out, B, T, Hn, D);
     return;
   }
 
   if (T >= 512 && D <= 64) {
     if (use_float4) {
+      log_attention_dispatch("tiled_bm16_d64_float4");
       launch_tiled_online<16, 64, true>(q, k, v, out, B, T, Hn, D);
     } else {
+      log_attention_dispatch("tiled_bm16_d64_scalar");
       launch_tiled_online<16, 64, false>(q, k, v, out, B, T, Hn, D);
     }
   } else if (T >= 128 && D <= 64) {
     if (use_float4) {
+      log_attention_dispatch("tiled_bm8_d64_float4");
       launch_tiled_online<8, 128, true>(q, k, v, out, B, T, Hn, D);
     } else {
+      log_attention_dispatch("tiled_bm8_d64_scalar");
       launch_tiled_online<8, 128, false>(q, k, v, out, B, T, Hn, D);
     }
   } else {
     if (use_float4) {
+      log_attention_dispatch("tiled_bm4_d64_float4");
       launch_tiled_online<4, 128, true>(q, k, v, out, B, T, Hn, D);
     } else {
+      log_attention_dispatch("tiled_bm4_d64_scalar");
       launch_tiled_online<4, 128, false>(q, k, v, out, B, T, Hn, D);
     }
   }
@@ -729,6 +750,152 @@ void dispatch_tiled_online_attention(
  * out:
  *   [B * T, num_heads * head_dim]
  */
+namespace {
+
+void validate_attention_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& out) {
+  assert_cuda_tensor(q);
+  assert_cuda_tensor(k);
+  assert_cuda_tensor(v);
+  assert_cuda_tensor(out);
+}
+
+void launch_checked_d64_tiled(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int Hn,
+    int D,
+    int block_m) {
+  if (D > 64) {
+    throw std::runtime_error("tiled BM4/BM8/BM16 wrappers require head_dim <= 64");
+  }
+
+  const bool use_float4 =
+      (D % 4 == 0) &&
+      is_aligned_16(q.data()) &&
+      is_aligned_16(k.data()) &&
+      is_aligned_16(v.data());
+
+  if (block_m == 4) {
+    if (use_float4) {
+      launch_tiled_online<4, 128, true>(q, k, v, out, B, T, Hn, D);
+    } else {
+      launch_tiled_online<4, 128, false>(q, k, v, out, B, T, Hn, D);
+    }
+  } else if (block_m == 8) {
+    if (use_float4) {
+      launch_tiled_online<8, 128, true>(q, k, v, out, B, T, Hn, D);
+    } else {
+      launch_tiled_online<8, 128, false>(q, k, v, out, B, T, Hn, D);
+    }
+  } else if (block_m == 16) {
+    if (use_float4) {
+      launch_tiled_online<16, 64, true>(q, k, v, out, B, T, Hn, D);
+    } else {
+      launch_tiled_online<16, 64, false>(q, k, v, out, B, T, Hn, D);
+    }
+  } else {
+    throw std::runtime_error("unsupported tiled block_m");
+  }
+}
+
+}  // namespace
+
+void causal_attention_dispatch_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim) {
+  validate_attention_out(q, k, v, out);
+  dispatch_tiled_online_attention(
+      q, k, v, out, B, T, num_heads, head_dim);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+void causal_attention_naive_fallback_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim) {
+  validate_attention_out(q, k, v, out);
+  launch_naive_fallback(q, k, v, out, B, T, num_heads, head_dim);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+void causal_attention_tiled_bm4_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim) {
+  validate_attention_out(q, k, v, out);
+  launch_checked_d64_tiled(q, k, v, out, B, T, num_heads, head_dim, 4);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+void causal_attention_tiled_bm8_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim) {
+  validate_attention_out(q, k, v, out);
+  launch_checked_d64_tiled(q, k, v, out, B, T, num_heads, head_dim, 8);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+void causal_attention_tiled_bm16_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim) {
+  validate_attention_out(q, k, v, out);
+  launch_checked_d64_tiled(q, k, v, out, B, T, num_heads, head_dim, 16);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+void causal_attention_row_online_d128_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim) {
+  validate_attention_out(q, k, v, out);
+  if (head_dim != 128) {
+    throw std::runtime_error("row_online_d128 wrapper requires head_dim == 128");
+  }
+  launch_row_online_d128_candidate(q, k, v, out, B, T, num_heads, head_dim);
+  CHECK_CUDA(cudaGetLastError());
+}
+
 Tensor causal_attention_naive_cuda_forward(
     const Tensor& q,
     const Tensor& k,
@@ -737,14 +904,8 @@ Tensor causal_attention_naive_cuda_forward(
     int T,
     int num_heads,
     int head_dim) {
-
-  assert_cuda_tensor(q);
-  assert_cuda_tensor(k);
-  assert_cuda_tensor(v);
-
   Tensor out({B * T, num_heads * head_dim}, DeviceType::CUDA);
-
-  dispatch_tiled_online_attention(
+  causal_attention_dispatch_cuda_forward_out(
       q,
       k,
       v,
@@ -753,8 +914,5 @@ Tensor causal_attention_naive_cuda_forward(
       T,
       num_heads,
       head_dim);
-
-  CHECK_CUDA(cudaGetLastError());
-
   return out;
 }

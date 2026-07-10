@@ -205,6 +205,78 @@ Tensor causal_attention_naive_cuda_forward(
     int num_heads,
     int head_dim);
 
+
+/**
+ * @brief benchmark 专用：默认 attention dispatch 的 in-place 输出版本。
+ *
+ * 该接口不改变 TransformerBlock 使用的 public forward，
+ * 只用于 benchmark 预分配 out 后避免把 Tensor 分配时间算进 kernel latency。
+ */
+void causal_attention_dispatch_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
+/** @brief benchmark 专用：强制 naive fallback，输出写入预分配 out。 */
+void causal_attention_naive_fallback_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
+/** @brief benchmark 专用：强制 tiled BM4 路径，要求 head_dim <= 64。 */
+void causal_attention_tiled_bm4_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
+/** @brief benchmark 专用：强制 tiled BM8 路径，要求 head_dim <= 64。 */
+void causal_attention_tiled_bm8_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
+/** @brief benchmark 专用：强制 tiled BM16 路径，要求 head_dim <= 64。 */
+void causal_attention_tiled_bm16_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
+/** @brief benchmark 专用：D=128 row-online candidate，要求 head_dim == 128。 */
+void causal_attention_row_online_d128_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    int B,
+    int T,
+    int num_heads,
+    int head_dim);
+
 /**
  * @brief SwiGLU 激活函数。
  *

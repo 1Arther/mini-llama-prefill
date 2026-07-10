@@ -31,6 +31,9 @@ target_link_libraries(mini_llama_core PUBLIC CUDA::cudart CUDA::cublas)
 add_executable(block_prefill src/main.cpp)
 target_link_libraries(block_prefill PRIVATE mini_llama_core)
 
+add_executable(attention_bench benchmarks/attention_bench.cu)
+target_link_libraries(attention_bench PRIVATE mini_llama_core)
+
 add_test(
   NAME block_correctness_smoke
   COMMAND ${Python3_EXECUTABLE}
