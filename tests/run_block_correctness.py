@@ -22,6 +22,8 @@ SHAPES = [
     ("tail_t511", 1, 511, 256, 4, 1024),
     ("tail_t513", 1, 513, 256, 4, 1024),
     ("d128_t128", 1, 128, 512, 4, 2048),
+    ("d128_tail_t129", 1, 129, 512, 4, 2048),
+    ("d128_long_t512", 1, 512, 512, 4, 2048),
 ]
 
 SMOKE_SHAPES = [SHAPES[0]]
@@ -49,12 +51,16 @@ def parse_max_abs(output):
     return values
 
 
-def dispatch_for(t, d):
+def dispatch_for(t, heads, d):
+    if d == 128:
+        if t >= 128 or heads >= 8:
+            return "warp_tiled_d128"
+        return "naive_fallback"
     if t < 64 or d > 64:
         return "naive_fallback"
-    if t >= 512:
+    if heads >= 8 and t >= 512:
         return "tiled_bm16"
-    if t >= 128:
+    if t >= 256 or (heads >= 8 and t >= 128):
         return "tiled_bm8"
     return "tiled_bm4"
 
@@ -116,7 +122,7 @@ def main():
             "heads": heads,
             "D": d,
             "I": inter,
-            "dispatch": dispatch_for(t, d),
+            "dispatch": dispatch_for(t, heads, d),
             "status": "PASS" if ok else "FAIL",
             "max_abs": max_abs,
         })

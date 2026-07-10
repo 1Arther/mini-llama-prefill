@@ -1,217 +1,93 @@
 # Mini LLaMA Prefill Block：CUDA FP32 推理原型
 
-这是一个面向学习、验证和逐步优化的 **单层 LLaMA-style Transformer Prefill Block** CUDA 项目。
+这是一个单层 LLaMA-style Transformer Prefill Block CUDA correctness prototype。v5 的重点是把 attention benchmark 做成可扫 shape、可导出 CSV 的工具，并基于 A40 实测调整 D=64/D=128 的默认 dispatch。
 
-当前版本是 v4，定位仍然是 correctness-first：先把完整 Transformer Block 的 FP32 前向链路、数据布局、多 shape 验证和 attention benchmark 基础设施打牢，再继续推进更激进的 kernel 优化。
+当前仍然不是完整 LLM runtime：没有 tokenizer、embedding、多层 decoder、KV Cache、decode、sampling、lm_head、FP16/BF16/Tensor Core 或真实权重加载。
 
-项目不是完整 LLM runtime，也不是 vLLM / TensorRT-LLM / FlashAttention 的替代品。
+## 1. Block 链路
 
----
-
-## 1. 当前实现范围
-
-当前实现的是一个单层 Transformer Block 的 Prefill forward。
-
-输入：
+输入输出：
 
 ```text
 x: [B, T, H]
-```
-
-输出：
-
-```text
 y: [B, T, H]
 ```
 
-完整计算链路：
+计算链路：
 
 ```text
 x
-→ RMSNorm
-→ QKV GEMM
-→ QKV layout transform
-→ RoPE(Q/K)
-→ causal attention
-→ output GEMM
-→ residual add + RMSNorm
-→ gate/up GEMM
-→ SwiGLU
-→ down GEMM
-→ residual add
-→ y
+-> RMSNorm
+-> QKV GEMM
+-> QKV layout transform
+-> RoPE(Q/K)
+-> causal attention
+-> output GEMM
+-> residual add + RMSNorm
+-> gate/up GEMM
+-> SwiGLU
+-> down GEMM
+-> residual add
+-> y
 ```
 
 默认 correctness shape：
 
 ```text
-B=1
-T=16
-H=64
-heads=4
-D=16
-I=128
-max_seq_len=16
+B=1, T=16, H=64, heads=4, D=16, I=128
 ```
 
-其中：
+## 2. 数据布局
+
+Q/K/V 使用 BHSD：
 
 ```text
-D = H / heads
-I = MLP intermediate size
+q/k/v: [B, heads, T, D]
+index = ((b * heads + h) * T + t) * D + d
 ```
 
----
-
-## 2. 当前没有实现的内容
-
-当前还没有实现：
-
-```text
-tokenizer
-embedding
-多层 decoder stack
-KV Cache
-GQA / MQA decode
-generation loop
-sampling
-final norm
-lm_head
-FP16 / BF16 / Tensor Core GEMM
-真实模型权重加载器
-完整 serving runtime
-```
-
-所以它更准确的定位是：
-
-```text
-FP32 CUDA Transformer Block correctness prototype
-```
-
----
-
-## 3. 工程结构
-
-```text
-.
-├── CMakeLists.txt
-├── README.md
-├── include/
-│   ├── cuda_context.h
-│   ├── cuda_utils.cuh
-│   ├── layer.h
-│   ├── network.h
-│   ├── ops.h
-│   ├── tensor.h
-│   └── transformer_block.h
-├── src/
-│   ├── attention_cuda.cu
-│   ├── attn_layout_transform_cuda.cu
-│   ├── cuda_context.cpp
-│   ├── gemm_cuda.cu
-│   ├── main.cpp
-│   ├── network.cpp
-│   ├── residual_add_cuda.cu
-│   ├── rmsnorm_cuda.cu
-│   ├── rope_cuda.cu
-│   ├── swiglu_cuda.cu
-│   ├── tensor.cpp
-│   └── transformer_block.cpp
-├── tools/
-│   └── compare_torch.py
-├── tests/
-│   └── run_block_correctness.py
-├── benchmarks/
-│   └── attention_bench.cu
-├── artifacts/
-└── build-a40/
-```
-
-核心文件：
-
-| 文件 | 作用 |
-| --- | --- |
-| `src/main.cpp` | 运行 Block Prefill，支持命令行 shape，导出 artifacts |
-| `tools/compare_torch.py` | PyTorch reference，对齐 QKV / Attention / MLP / Block，并返回 PASS/FAIL 退出码 |
-| `tests/run_block_correctness.py` | 多 shape correctness runner，串行运行，避免共享 `artifacts/` 并发冲突 |
-| `benchmarks/attention_bench.cu` | 独立 causal attention benchmark，使用 CUDA Event 计时 |
-| `src/attention_cuda.cu` | naive fallback、tiled online-softmax、D=128 row-online candidate 和 dispatch |
-| `include/ops.h` | CUDA 算子 public 声明，以及 benchmark-only attention wrapper |
-| `src/transformer_block.cpp` | 单层 Transformer Block 串联逻辑 |
-
----
-
-## 4. 数据布局
-
-Block 输入输出语义：
-
-```text
-x: [B, T, H]
-y: [B, T, H]
-```
-
-GEMM 内部按连续内存展平为：
-
-```text
-[B*T, H]
-```
-
-QKV projection 输出：
-
-```text
-packed_qkv: [B*T, 3*H]
-```
-
-`attn_layout_transform_cuda_forward` 会把 packed QKV 拆成 BHSD：
-
-```text
-q: [B, heads, T, D]
-k: [B, heads, T, D]
-v: [B, heads, T, D]
-```
-
-BHSD 线性地址：
-
-```text
-((b * heads + h) * T + t) * D + d
-```
-
-Attention 输出写回：
+Attention 输出：
 
 ```text
 out: [B*T, heads*D]
+index = (b * T + qpos) * (heads * D) + h * D + d
 ```
 
-线性地址：
+v5 没有改变 Tensor 数据布局。
 
-```text
-out[(b * T + qpos) * (heads * D) + h * D + d]
+## 3. 构建与基础验证
+
+```bash
+conda activate mini-llm-a40
+cd ~/mini_llama_prefill
+
+cmake -S . -B build-a40 -G Ninja \
+  -DCMAKE_CUDA_COMPILER="$CONDA_PREFIX/bin/nvcc" \
+  -DCUDAToolkit_ROOT="$CONDA_PREFIX" \
+  -DCMAKE_CXX_COMPILER="$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" \
+  -DCMAKE_CUDA_HOST_COMPILER="$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" \
+  -DCMAKE_CUDA_ARCHITECTURES=86
+
+cmake --build build-a40 --clean-first -j
 ```
 
-v4 没有改变任何 Tensor 数据布局。
+默认 Block correctness：
 
----
+```bash
+rm -rf artifacts
+CUDA_VISIBLE_DEVICES=0 ./build-a40/block_prefill
+CUDA_VISIBLE_DEVICES=0 python tools/compare_torch.py
+```
 
-## 5. 已实现算子状态
+CTest：
 
-| 算子 | 当前实现 |
-| --- | --- |
-| GEMM | cuBLAS FP32 GEMM |
-| RMSNorm | CUDA RMSNorm |
-| Add + RMSNorm | fused residual add + RMSNorm |
-| Residual Add | scalar fallback + float4 fast path |
-| QKV Layout Transform | packed QKV 到 BHSD |
-| RoPE | cos/sin cache，Q/K fused，float2 fast path / scalar fallback |
-| Causal Attention | naive correctness fallback + tiled online-softmax + D=128 row-online candidate |
-| SwiGLU | scalar fused + float4 fast path |
+```bash
+CUDA_VISIBLE_DEVICES=0 ctest --test-dir build-a40 --output-on-failure
+```
 
----
+## 4. 命令行 Shape
 
-## 6. 命令行 Shape
-
-v4 开始，`block_prefill` 支持命令行 shape。
-
-参数：
+`block_prefill` 支持：
 
 ```text
 --batch
@@ -220,17 +96,6 @@ v4 开始，`block_prefill` 支持命令行 shape。
 --heads
 --intermediate
 --max-seq-len
-```
-
-不传参数时保持默认：
-
-```text
-B=1
-T=16
-H=64
-heads=4
-I=128
-max_seq_len=16
 ```
 
 示例：
@@ -245,212 +110,38 @@ CUDA_VISIBLE_DEVICES=0 ./build-a40/block_prefill \
   --max-seq-len 128
 ```
 
-启动时会打印实际配置：
+`artifacts/meta.json` 记录实际运行的 `B/T/H/heads/D/I/max_seq_len/eps`。
 
-```text
-B
-T
-H
-heads
-D
-I
-max_seq_len
-```
+## 5. Attention Dispatch
 
-`artifacts/meta.json` 也会记录实际运行 shape，包括：
-
-```text
-B, T, H, heads, D, I, max_seq_len, eps
-```
-
-参数检查包括：
-
-```text
-batch > 0
-seq_len > 0
-hidden > 0
-heads > 0
-intermediate > 0
-hidden % heads == 0
-head_dim % 2 == 0
-max_seq_len >= seq_len
-```
-
----
-
-## 7. PyTorch 对齐脚本
-
-运行：
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python tools/compare_torch.py
-```
-
-脚本会读取：
-
-```text
-artifacts/meta.json
-artifacts/*.bin
-```
-
-并对齐：
-
-```text
-QKV
-Attention
-MLP
-Block
-```
-
-阈值：
-
-```text
-QKV max_abs <= 1e-5
-Attention max_abs <= 1e-5
-MLP max_abs <= 1e-5
-Block max_abs <= 1e-5
-```
-
-全部通过时：
-
-```text
-Correctness: PASS
-exit code 0
-```
-
-任意一项失败、文件缺失、文件大小和 meta shape 不一致时：
-
-```text
-Correctness: FAIL
-exit code != 0
-```
-
----
-
-## 8. CTest
-
-v4 已接入 CTest。
-
-重新配置：
-
-```bash
-cmake -S . -B build-a40 -G Ninja \
-  -DCMAKE_CUDA_COMPILER="$CONDA_PREFIX/bin/nvcc" \
-  -DCUDAToolkit_ROOT="$CONDA_PREFIX" \
-  -DCMAKE_CXX_COMPILER="$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" \
-  -DCMAKE_CUDA_HOST_COMPILER="$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" \
-  -DCMAKE_CUDA_ARCHITECTURES=86
-```
-
-编译：
-
-```bash
-cmake --build build-a40 --clean-first -j
-```
-
-运行测试：
-
-```bash
-CUDA_VISIBLE_DEVICES=0 ctest --test-dir build-a40 --output-on-failure
-```
-
-当前注册两个测试：
-
-```text
-block_correctness_smoke
-block_correctness_all_shapes
-```
-
-`block_correctness_smoke` 只跑默认小 shape，适合频繁运行。
-
-`block_correctness_all_shapes` 会跑 v4 的多 shape 验证表。
-
----
-
-## 9. 多 Shape Correctness
-
-手动运行：
-
-```bash
-CUDA_VISIBLE_DEVICES=0 tests/run_block_correctness.py ./build-a40/block_prefill --all
-```
-
-v4 覆盖：
-
-```text
-fallback_t16
-bm4_t64
-bm8_t128
-bm16_t512
-tail_t65
-tail_t127
-tail_t129
-tail_t511
-tail_t513
-d128_t128
-```
-
-当前 A40 实测结果：
-
-| name | B | T | H | heads | D | I | dispatch | QKV max_abs | Attention max_abs | MLP max_abs | Block max_abs | status |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
-| fallback_t16 | 1 | 16 | 64 | 4 | 16 | 128 | naive_fallback | 5.960464e-08 | 1.490116e-08 | 4.656613e-10 | 1.490116e-08 | PASS |
-| bm4_t64 | 1 | 64 | 256 | 4 | 64 | 1024 | tiled_bm4_d64_float4 | 1.490116e-07 | 4.470348e-08 | 1.024455e-08 | 2.980232e-08 | PASS |
-| bm8_t128 | 1 | 128 | 256 | 4 | 64 | 1024 | tiled_bm8_d64_float4 | 1.788139e-07 | 1.192093e-07 | 9.313226e-09 | 2.980232e-08 | PASS |
-| bm16_t512 | 1 | 512 | 256 | 4 | 64 | 1024 | tiled_bm16_d64_float4 | 2.384186e-07 | 4.842877e-08 | 1.303852e-08 | 2.980232e-08 | PASS |
-| tail_t65 | 1 | 65 | 256 | 4 | 64 | 1024 | tiled_bm4_d64_float4 | 1.639128e-07 | 4.470348e-08 | 1.117587e-08 | 2.980232e-08 | PASS |
-| tail_t127 | 1 | 127 | 256 | 4 | 64 | 1024 | tiled_bm4_d64_float4 | 1.788139e-07 | 5.960464e-08 | 1.303852e-08 | 2.980232e-08 | PASS |
-| tail_t129 | 1 | 129 | 256 | 4 | 64 | 1024 | tiled_bm8_d64_float4 | 1.788139e-07 | 4.470348e-08 | 1.117587e-08 | 2.980232e-08 | PASS |
-| tail_t511 | 1 | 511 | 256 | 4 | 64 | 1024 | tiled_bm8_d64_float4 | 2.384186e-07 | 8.940697e-08 | 1.117587e-08 | 2.980232e-08 | PASS |
-| tail_t513 | 1 | 513 | 256 | 4 | 64 | 1024 | tiled_bm16_d64_float4 | 2.682209e-07 | 4.470348e-08 | 1.117587e-08 | 2.980232e-08 | PASS |
-| d128_t128 | 1 | 128 | 512 | 4 | 128 | 2048 | naive_fallback | 3.576279e-07 | 8.940697e-08 | 3.725290e-08 | 5.960464e-08 | PASS |
-
-说明：默认 `T=16,D=16` 只覆盖 naive fallback。v4 开始系统验证 BM4、BM8、BM16、query tail、K/V tail 和 D=128 fallback。
-
----
-
-## 10. Attention Dispatch 日志
-
-默认不打印 attention dispatch。
-
-需要观察实际路径时设置：
+默认不打印 dispatch。需要观察时：
 
 ```bash
 MINI_LLAMA_LOG_ATTENTION_DISPATCH=1
 ```
 
-示例输出：
+v5 A40 dispatch：
 
 ```text
-attention dispatch: naive_fallback
-attention dispatch: tiled_bm4_d64_float4
-attention dispatch: tiled_bm8_d64_float4
-attention dispatch: tiled_bm16_d64_float4
-```
+D == 128:
+  if T >= 128 or heads >= 8 -> warp_tiled_d128
+  else                       -> naive_fallback
 
-当前 dispatch 规则：
-
-```text
-T < 64 或 D > 64:
+D > 64:
   naive_fallback
 
-T >= 512 且 D <= 64:
-  tiled_bm16
-
-T >= 128 且 D <= 64:
-  tiled_bm8
-
-64 <= T < 128 且 D <= 64:
-  tiled_bm4
+D <= 64:
+  if T < 64                  -> naive_fallback
+  else if heads >= 8 && T>=512 -> tiled_bm16
+  else if T>=256 or (heads>=8 && T>=128) -> tiled_bm8
+  else                       -> tiled_bm4
 ```
 
-D=128 当前默认回退 naive fallback。row-online D=128 candidate 只在 benchmark 中显式运行，不作为默认 dispatch。
+D=64 dispatch 来自 A40 heads=4/8 sweep。D=128 `warp_tiled_d128` 已在目标 correctness shape 通过，并且在连续多个 T 上快于 naive，因此进入默认 dispatch；T=64,heads=4 保留 naive，因为实测 naive 更快。
 
----
+## 6. Attention Benchmark
 
-## 11. Attention Benchmark
-
-构建后运行：
+单次 benchmark：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./build-a40/attention_bench \
@@ -459,106 +150,205 @@ CUDA_VISIBLE_DEVICES=0 ./build-a40/attention_bench \
   --heads 4 \
   --head-dim 64 \
   --warmup 20 \
+  --iters 200 \
+  --repeat 3
+```
+
+CSV 模式：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 ./build-a40/attention_bench \
+  --seq-len 128 --heads 4 --head-dim 64 --csv
+```
+
+CSV 字段：
+
+```text
+B,T,heads,D,kernel,avg_ms,max_abs_error,speedup_vs_naive,supported
+```
+
+unsupported kernel 使用：
+
+```text
+N/A,N/A,N/A,false
+```
+
+`--repeat N` 表示完整重复 benchmark N 轮，最终取中位数；默认 `repeat=3`。
+
+## 7. Attention Sweep
+
+D=64 sweep：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python tools/run_attention_sweep.py \
+  --binary ./build-a40/attention_bench \
+  --output attention_d64_h4_a40.csv \
+  --heads 4 \
+  --head-dim 64 \
+  --warmup 20 \
   --iters 200
 ```
 
-benchmark 输出字段：
+D=128 sweep：
 
-```text
-kernel
-avg_ms
-max_abs_error
-speedup_vs_naive
+```bash
+CUDA_VISIBLE_DEVICES=0 python tools/run_attention_sweep.py \
+  --binary ./build-a40/attention_bench \
+  --output attention_d128_h4_a40.csv \
+  --heads 4 \
+  --head-dim 128 \
+  --warmup 20 \
+  --iters 200
 ```
 
-计时方式：
+生成的 CSV 默认不提交；README 中只保留整理后的 A40 实测结果。
 
-```text
-CUDA Event
-warmup 后再计时
-不把 H2D / D2H / 初始化算进 kernel latency
-naive fallback 输出作为 correctness reference
+## 8. D=64 A40 Sweep 结果
+
+表中时间单位为 ms，`gap` 是 default 相对最快正确 kernel 的差距。
+
+### heads=4, D=64
+
+| T | BM4 | BM8 | BM16 | default | fastest | gap |
+| ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 64 | 0.010112 | 0.014003 | 0.022001 | 0.010112 | default_dispatch | 0.00% |
+| 96 | 0.015447 | 0.019379 | 0.030510 | 0.015437 | default_dispatch | 0.00% |
+| 128 | 0.019533 | 0.024868 | 0.039229 | 0.019533 | default_dispatch | 0.00% |
+| 192 | 0.033403 | 0.038856 | 0.056663 | 0.033403 | default_dispatch | 0.00% |
+| 256 | 0.053668 | 0.050821 | 0.074348 | 0.050785 | default_dispatch | 0.00% |
+| 384 | 0.096589 | 0.089349 | 0.123259 | 0.089052 | default_dispatch | 0.00% |
+| 512 | 0.149289 | 0.142679 | 0.158828 | 0.142828 | tiled_bm8 | 0.10% |
+| 768 | 0.304210 | 0.271299 | 0.283141 | 0.271590 | tiled_bm8 | 0.11% |
+| 1024 | 0.500925 | 0.435041 | 0.439475 | 0.435564 | tiled_bm8 | 0.12% |
+
+### heads=8, D=64
+
+| T | BM4 | BM8 | BM16 | default | fastest | gap |
+| ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 64 | 0.012017 | 0.014095 | 0.021862 | 0.012012 | default_dispatch | 0.00% |
+| 96 | 0.020818 | 0.022892 | 0.030541 | 0.020792 | default_dispatch | 0.00% |
+| 128 | 0.029686 | 0.028713 | 0.039424 | 0.028708 | default_dispatch | 0.00% |
+| 192 | 0.053356 | 0.049101 | 0.071255 | 0.049091 | default_dispatch | 0.00% |
+| 256 | 0.082217 | 0.076759 | 0.089370 | 0.076759 | default_dispatch | 0.00% |
+| 384 | 0.158648 | 0.139336 | 0.155894 | 0.139361 | tiled_bm8 | 0.02% |
+| 512 | 0.261965 | 0.225085 | 0.214108 | 0.214241 | tiled_bm16 | 0.06% |
+| 768 | 0.550804 | 0.454395 | 0.426394 | 0.426163 | default_dispatch | 0.00% |
+| 1024 | 0.938066 | 0.764534 | 0.690652 | 0.691174 | tiled_bm16 | 0.08% |
+
+v5 调优前，heads=4 的 T=128/192 默认 BM8 明显慢于 BM4，T>=512 默认 BM16 慢于 BM8。v5 调优后，heads=4/8 的 default 与最快正确 kernel 差距均约小于 0.2%。
+
+## 9. D=128 Warp-Tiled Candidate
+
+新增 kernel：
+
+```cpp
+template<int BLOCK_M, int BLOCK_N>
+__global__ void attention_warp_tiled_d128_kernel(...)
 ```
 
-当前 A40 实测结果如下。
+当前固定：
 
-### T=64, D=64
+```text
+D=128
+BLOCK_M=4
+BLOCK_N=32
+THREADS=128
+WARPS=4
+```
 
-| kernel | avg_ms | max_abs_error | speedup_vs_naive |
-| --- | ---: | ---: | ---: |
-| naive_fallback | 0.012001 | 0.000000e+00 | 1.000x |
-| default_dispatch | 0.010071 | 2.980232e-08 | 1.192x |
-| tiled_bm4 | 0.010051 | 2.980232e-08 | 1.194x |
-| tiled_bm8 | 0.014003 | 2.980232e-08 | 0.857x |
-| tiled_bm16 | 0.021985 | 2.980232e-08 | 0.546x |
-| row_online_d128 | N/A | N/A | N/A |
+映射：
 
-### T=128, D=64
+```text
+warp 0 -> query row 0
+warp 1 -> query row 1
+warp 2 -> query row 2
+warp 3 -> query row 3
+```
 
-| kernel | avg_ms | max_abs_error | speedup_vs_naive |
-| --- | ---: | ---: | ---: |
-| naive_fallback | 0.034043 | 0.000000e+00 | 1.000x |
-| default_dispatch | 0.024878 | 4.470348e-08 | 1.368x |
-| tiled_bm4 | 0.019497 | 4.470348e-08 | 1.746x |
-| tiled_bm8 | 0.024893 | 4.470348e-08 | 1.368x |
-| tiled_bm16 | 0.039219 | 4.470348e-08 | 0.868x |
-| row_online_d128 | N/A | N/A | N/A |
+每个 lane 负责 4 个维度：
 
-### T=512, D=64
+```text
+d0 = lane
+d1 = lane + 32
+d2 = lane + 64
+d3 = lane + 96
+```
 
-| kernel | avg_ms | max_abs_error | speedup_vs_naive |
-| --- | ---: | ---: | ---: |
-| naive_fallback | 0.321567 | 0.000000e+00 | 1.000x |
-| default_dispatch | 0.159104 | 3.352761e-08 | 2.021x |
-| tiled_bm4 | 0.149284 | 3.352761e-08 | 2.154x |
-| tiled_bm8 | 0.142986 | 3.352761e-08 | 2.249x |
-| tiled_bm16 | 0.158899 | 3.352761e-08 | 2.024x |
-| row_online_d128 | N/A | N/A | N/A |
+Q/K dot 使用每 lane 4 维 partial，然后用 `__shfl_down_sync` 做 warp reduction。K/V tile 放 shared memory，供 4 个 warp 复用。每个 lane 用寄存器维护 4 个 accumulator：`acc0..acc3`。kernel 使用 online softmax：
 
-### T=128, D=128
+```text
+m_new = max(m_old, tile_max)
+alpha = exp(m_old - m_new)
+p = exp(score - m_new)
+l_new = alpha * l_old + sum(p)
+acc = alpha * acc_old + p @ V
+```
 
-| kernel | avg_ms | max_abs_error | speedup_vs_naive |
-| --- | ---: | ---: | ---: |
-| naive_fallback | 0.060293 | 0.000000e+00 | 1.000x |
-| default_dispatch | 0.060273 | 0.000000e+00 | 1.000x |
-| tiled_bm4 | N/A | N/A | N/A |
-| tiled_bm8 | N/A | N/A | N/A |
-| tiled_bm16 | N/A | N/A | N/A |
-| row_online_d128 | 0.092524 | 2.980232e-08 | 0.652x |
+支持 query tail、K/V tile tail 和 causal mask；不会存储完整 T 长度 scores/probs。
 
-### T=512, D=128
+## 10. D=128 Correctness
 
-| kernel | avg_ms | max_abs_error | speedup_vs_naive |
-| --- | ---: | ---: | ---: |
-| naive_fallback | 0.603459 | 0.000000e+00 | 1.000x |
-| default_dispatch | 0.603044 | 0.000000e+00 | 1.001x |
-| tiled_bm4 | N/A | N/A | N/A |
-| tiled_bm8 | N/A | N/A | N/A |
-| tiled_bm16 | N/A | N/A | N/A |
-| row_online_d128 | 1.054101 | 3.352761e-08 | 0.572x |
+独立 attention benchmark 使用 naive fallback 作为 reference，warp_tiled_d128 结果：
 
-结论：D=64 tiled path correctness 通过，并且部分 shape 快于 naive。D=128 默认 dispatch 仍是 naive fallback；row-online D=128 candidate 数学正确，但当前 A40 实测慢于 naive，因此不默认启用。
+| T | max_abs_error | status |
+| ---: | ---: | --- |
+| 64 | 2.980232e-08 | PASS |
+| 65 | 2.980232e-08 | PASS |
+| 127 | 2.980232e-08 | PASS |
+| 128 | 2.235174e-08 | PASS |
+| 129 | 2.980232e-08 | PASS |
+| 256 | 4.470348e-08 | PASS |
+| 511 | 4.470348e-08 | PASS |
+| 512 | 2.980232e-08 | PASS |
+| 513 | 2.980232e-08 | PASS |
+| 1024 | 2.980232e-08 | PASS |
 
----
+Block correctness 额外覆盖：
 
-## 12. 开发约束
+| shape | dispatch | Attention max_abs | Block max_abs | status |
+| --- | --- | ---: | ---: | --- |
+| T=128,H=512,heads=4,D=128 | warp_tiled_d128 | 8.940697e-08 | 5.960464e-08 | PASS |
+| T=129,H=512,heads=4,D=128 | warp_tiled_d128 | 8.940697e-08 | 4.470348e-08 | PASS |
+| T=512,H=512,heads=4,D=128 | warp_tiled_d128 | 1.192093e-07 | 5.960464e-08 | PASS |
 
-1. 保持 C++17 / CUDA 17。
-2. 不引入第三方参数解析库和测试框架。
+## 11. D=128 A40 Benchmark
+
+### heads=4, D=128
+
+| T | naive | row_online | warp_tiled | default | fastest | gap |
+| ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 64 | 0.019226 | 0.031447 | 0.021693 | 0.019220 | default_dispatch | 0.00% |
+| 128 | 0.060396 | 0.092564 | 0.045020 | 0.045030 | warp_tiled_d128 | 0.02% |
+| 256 | 0.172554 | 0.297001 | 0.145198 | 0.145203 | warp_tiled_d128 | 0.00% |
+| 512 | 0.603525 | 1.053650 | 0.474926 | 0.475090 | warp_tiled_d128 | 0.03% |
+| 1024 | 2.141261 | 4.018724 | 1.710556 | 1.710526 | default_dispatch | 0.00% |
+
+### heads=8, D=128
+
+| T | naive | row_online | warp_tiled | default | fastest | gap |
+| ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 64 | 0.035133 | 0.052618 | 0.023235 | 0.023199 | default_dispatch | 0.00% |
+| 128 | 0.093189 | 0.159053 | 0.074972 | 0.075080 | warp_tiled_d128 | 0.14% |
+| 256 | 0.316083 | 0.546729 | 0.240148 | 0.240271 | warp_tiled_d128 | 0.05% |
+| 512 | 1.132646 | 2.062787 | 0.878807 | 0.878653 | default_dispatch | 0.00% |
+| 1024 | 4.198677 | 7.814569 | 3.258977 | 3.259515 | warp_tiled_d128 | 0.02% |
+
+`row_online_d128` 保留为 candidate，但 v5 A40 实测仍慢于 naive 和 warp_tiled。`warp_tiled_d128` 已进入默认 dispatch：heads=4 从 T>=128 启用，heads>=8 从 T>=64 启用。
+
+## 12. 多 Shape Correctness Runner
+
+```bash
+CUDA_VISIBLE_DEVICES=0 tests/run_block_correctness.py ./build-a40/block_prefill --all
+```
+
+当前覆盖 D=16、D=64、D=128、BM4/BM8/BM16、query tail、K/V tail 和 D=128 long sequence。
+
+## 13. 开发约束
+
+1. 保持 C++17 / CUDA。
+2. 不引入第三方库。
 3. 不改变 Tensor 数据布局。
-4. 不删除 naive correctness fallback。
-5. 不默认启用未经过 benchmark 验证的新路径。
-6. benchmark 使用 CUDA Event 计时。
-7. 多 shape correctness 禁止并行运行，因为共享 `artifacts/`。
-8. build、artifacts、benchmark 临时输出不应提交。
-
----
-
-## 13. 后续计划
-
-1. 根据 A40 benchmark 重新评估默认 dispatch，例如 T=128 和 T=512 下 BM4/BM8 的取舍。
-2. 实现真正的 D=128 BLOCK_M × BLOCK_N tiled attention。
-3. 增加 FP16 / BF16 和 Tensor Core GEMM 路径。
-4. 引入真实权重加载。
-5. 扩展多层 decoder stack。
-6. 实现 KV Cache 和 decode step。
+4. 不删除 naive fallback、BM4/BM8/BM16 或 row_online_d128 candidate。
+5. 不默认启用 correctness 或性能未验证的新路径。
+6. benchmark 使用 CUDA Event，不把 H2D/D2H/初始化计入 kernel latency。
+7. 不提交 build、artifacts、CSV 或临时日志。
