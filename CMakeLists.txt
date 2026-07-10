@@ -7,6 +7,9 @@ set(CMAKE_CUDA_ARCHITECTURES 86)
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3")
 
 find_package(CUDAToolkit REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+enable_testing()
 
 add_library(mini_llama_core
   src/tensor.cpp
@@ -27,3 +30,19 @@ target_link_libraries(mini_llama_core PUBLIC CUDA::cudart CUDA::cublas)
 
 add_executable(block_prefill src/main.cpp)
 target_link_libraries(block_prefill PRIVATE mini_llama_core)
+
+add_test(
+  NAME block_correctness_smoke
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/tests/run_block_correctness.py
+          $<TARGET_FILE:block_prefill>
+          --smoke
+)
+
+add_test(
+  NAME block_correctness_all_shapes
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/tests/run_block_correctness.py
+          $<TARGET_FILE:block_prefill>
+          --all
+)
