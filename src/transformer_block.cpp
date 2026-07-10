@@ -124,7 +124,8 @@ TransformerBlockLayer::TransformerBlockLayer(
           weights.rms2)),
 
       wqkv_(make_weight(
-          {config.hidden, 3 * config.hidden},
+          {config.hidden, config.hidden +
+              2 * (config.hidden / config.num_q_heads) * config.num_kv_heads},
           config.device,
           weights.wqkv)),
 
@@ -148,12 +149,17 @@ TransformerBlockLayer::TransformerBlockLayer(
           config.device,
           weights.wdown)) {
 
-  if (cfg_.hidden % cfg_.num_heads != 0) {
+  if (cfg_.hidden % cfg_.num_q_heads != 0) {
     throw std::runtime_error(
-        "hidden must be divisible by num_heads");
+        "hidden must be divisible by num_q_heads");
   }
 
-  const int head_dim = cfg_.hidden / cfg_.num_heads;
+  if (cfg_.num_q_heads % cfg_.num_kv_heads != 0) {
+    throw std::runtime_error(
+        "num_q_heads must be divisible by num_kv_heads");
+  }
+
+  const int head_dim = cfg_.hidden / cfg_.num_q_heads;
 
   max_seq_len_ = cfg_.max_seq_len > 0
       ? cfg_.max_seq_len
@@ -243,16 +249,17 @@ TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
   const int B = cfg_.batch;
   const int T = cfg_.seq_len;
   const int H = cfg_.hidden;
-  const int heads = cfg_.num_heads;
+  const int q_heads = cfg_.num_q_heads;
+  const int kv_heads = cfg_.num_kv_heads;
 
   /**
    * 每个 attention head 的维度。
    *
    * 要求：
    *
-   * H % heads == 0
+   * H % q_heads == 0
    */
-  const int D = H / heads;
+  const int D = H / q_heads;
 
   /**
    * ========================================
@@ -296,7 +303,8 @@ TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
           qkv,
           B,
           T,
-          heads,
+          q_heads,
+          kv_heads,
           D);
 
   /**
@@ -313,8 +321,8 @@ TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
       rope_sin_cache_,
       B,
       T,
-      heads,
-      heads,
+      q_heads,
+      kv_heads,
       D,
       rotary_dim_,
       0);
@@ -339,7 +347,8 @@ TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
           qkv_split.v,
           B,
           T,
-          heads,
+          q_heads,
+          kv_heads,
           D);
 
   /**
@@ -452,6 +461,9 @@ TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
   return TransformerBlockOutput{
       std::move(y),
       std::move(qkv),
+      std::move(qkv_split.q),
+      std::move(qkv_split.k),
+      std::move(qkv_split.v),
       std::move(attn),
       std::move(mlp)};
 }

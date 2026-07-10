@@ -56,11 +56,21 @@ struct TransformerBlockConfig {
     /**
      * @brief Attention Query Head 数量。
      *
-     * 当前版本标准 MHA 中：
+     * num_q_heads 决定 hidden 和 attention 输出宽度：
      *
-     * num_heads * head_dim = hidden
+     * hidden = num_q_heads * head_dim
      */
-    int num_heads = 4;
+    int num_q_heads = 4;
+
+    /**
+     * @brief Attention K/V Head 数量。
+     *
+     * num_kv_heads 决定 K/V 投影宽度和 K/V head 数。
+     * MHA: num_q_heads == num_kv_heads
+     * GQA: num_q_heads > num_kv_heads
+     * MQA: num_kv_heads == 1
+     */
+    int num_kv_heads = 4;
 
     /**
      * @brief MLP 中间层维度。
@@ -231,6 +241,27 @@ struct TransformerBlockOutput {
      * [B*T, 3*H]
      */
     Tensor qkv;
+
+    /**
+     * @brief layout transform 后的 Q。
+     *
+     * shape: [B, num_q_heads, T, head_dim]
+     */
+    Tensor q;
+
+    /**
+     * @brief layout transform 后的 K。
+     *
+     * shape: [B, num_kv_heads, T, head_dim]
+     */
+    Tensor k;
+
+    /**
+     * @brief layout transform 后的 V。
+     *
+     * shape: [B, num_kv_heads, T, head_dim]
+     */
+    Tensor v;
 
     /**
      * @brief Attention 子层输出。

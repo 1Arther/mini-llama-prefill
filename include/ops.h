@@ -135,7 +135,8 @@ QKV attn_layout_transform_cuda_forward(
     const Tensor& packed_qkv,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 /**
@@ -202,7 +203,8 @@ Tensor causal_attention_naive_cuda_forward(
     const Tensor& v,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 
@@ -219,7 +221,8 @@ void causal_attention_dispatch_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 /** @brief benchmark 专用：强制 naive fallback，输出写入预分配 out。 */
@@ -230,7 +233,8 @@ void causal_attention_naive_fallback_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 /** @brief benchmark 专用：强制 tiled BM4 路径，要求 head_dim <= 64。 */
@@ -241,7 +245,8 @@ void causal_attention_tiled_bm4_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 /** @brief benchmark 专用：强制 tiled BM8 路径，要求 head_dim <= 64。 */
@@ -252,7 +257,8 @@ void causal_attention_tiled_bm8_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 /** @brief benchmark 专用：强制 tiled BM16 路径，要求 head_dim <= 64。 */
@@ -263,7 +269,8 @@ void causal_attention_tiled_bm16_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 /** @brief benchmark 专用：D=128 row-online candidate，要求 head_dim == 128。 */
@@ -274,7 +281,8 @@ void causal_attention_row_online_d128_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 
@@ -288,7 +296,8 @@ void causal_attention_warp_tiled_d128_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim);
 
 /**
