@@ -15,7 +15,8 @@ namespace {
 
 /**
  * @brief 历史 correctness-first fallback。
- * Q/K/V: [B, Hn, T, D]    # BHSD
+ * Q/K/V: [B, QH,
+      KVH, T, D]    # BHSD
  * 这个 kernel 保留给极端 shape 使用，例如 head_dim 超过当前 optimized
  * kernel 支持范围时。默认路径已经不走它。
  *
@@ -29,19 +30,22 @@ __global__ void attention_naive_fallback_kernel(
     float* out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D) {
 
   int qpos = blockIdx.x;
-  int h = blockIdx.y;
+  int qh = blockIdx.y;
   int b = blockIdx.z;
   int tid = threadIdx.x;
+  const int group_size = QH / KVH;
+  const int kvh = qh / group_size;
 
   extern __shared__ float smem[];
   float* reduce = smem;
   float* probs = smem + blockDim.x;
 
-  const int q_base = ((b * Hn + h) * T + qpos) * D;
+  const int q_base = ((b * QH + qh) * T + qpos) * D;
   const float scale = rsqrtf(static_cast<float>(D));
 
   float local_max = -CUDART_INF_F;
@@ -50,7 +54,7 @@ __global__ void attention_naive_fallback_kernel(
     float score = -CUDART_INF_F;
 
     if (key <= qpos) {
-      const int k_base = ((b * Hn + h) * T + key) * D;
+      const int k_base = ((b * KVH + kvh) * T + key) * D;
       float dot = 0.0f;
 
       for (int d = 0; d < D; ++d) {
@@ -109,11 +113,11 @@ __global__ void attention_naive_fallback_kernel(
 
     for (int key = 0; key <= qpos; ++key) {
       const float prob = probs[key] * inv_sum;
-      const int v_idx = ((b * Hn + h) * T + key) * D + d;
+      const int v_idx = ((b * KVH + kvh) * T + key) * D + d;
       acc += prob * v[v_idx];
     }
 
-    out[(b * T + qpos) * (Hn * D) + h * D + d] = acc;
+    out[(b * T + qpos) * (QH * D) + qh * D + d] = acc;
   }
 }
 
@@ -126,12 +130,12 @@ __global__ void attention_naive_fallback_kernel(
  * 输入 Q/K/V 布局保持 BHSD：
  *
  *   q/k/v[b, h, t, d]
- *   -> ((b * Hn + h) * T + t) * D + d
+ *   -> ((b * QH + qh) * T + t) * D + d
  *
  * 输出布局保持当前 Mini LLaMA 约定：
  *
  *   out[b, qpos, h, d]
- *   -> (b * T + qpos) * (Hn * D) + h * D + d
+ *   -> (b * T + qpos) * (QH * D) + qh * D + d
  *
  * 每个 CUDA block 处理同一个 (b, h) 下的 BLOCK_M 个 query row，
  * 每轮加载 BLOCK_N 个 K/V token。对完全位于 query tile 右侧的
@@ -150,7 +154,8 @@ __global__ void attention_tiled_online_kernel(
     float* __restrict__ out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D,
     float scale) {
 
@@ -161,8 +166,10 @@ __global__ void attention_tiled_online_kernel(
 
   const int tid = threadIdx.x;
   const int q_block = blockIdx.x;
-  const int h = blockIdx.y;
+  const int qh = blockIdx.y;
   const int b = blockIdx.z;
+  const int group_size = QH / KVH;
+  const int kvh = qh / group_size;
 
   const int q_start = q_block * BLOCK_M;
   int q_end = q_start + BLOCK_M - 1;
@@ -170,9 +177,9 @@ __global__ void attention_tiled_online_kernel(
     q_end = T - 1;
   }
 
-  const float* q_base = q + (b * Hn + h) * T * D;
-  const float* k_base = k + (b * Hn + h) * T * D;
-  const float* v_base = v + (b * Hn + h) * T * D;
+  const float* q_base = q + (b * QH + qh) * T * D;
+  const float* k_base = k + (b * KVH + kvh) * T * D;
+  const float* v_base = v + (b * KVH + kvh) * T * D;
 
   __shared__ float q_smem[BLOCK_M][SMEM_D];
   __shared__ float k_smem[BLOCK_N][SMEM_D];
@@ -416,7 +423,7 @@ __global__ void attention_tiled_online_kernel(
         const float denom = l_smem[qi];
         const float value = denom > 0.0f ? acc_reg[item] / denom : 0.0f;
 
-        out[(b * T + qpos) * (Hn * D) + h * D + d] = value;
+        out[(b * T + qpos) * (QH * D) + qh * D + d] = value;
       }
     }
   }
@@ -441,14 +448,17 @@ __global__ void attention_row_online_d128_kernel(
     float* __restrict__ out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D,
     float scale) {
 
   const int qpos = blockIdx.x;
-  const int h = blockIdx.y;
+  const int qh = blockIdx.y;
   const int b = blockIdx.z;
   const int tid = threadIdx.x;
+  const int group_size = QH / KVH;
+  const int kvh = qh / group_size;
 
   constexpr int SMEM_D = MAX_D + 1;
 
@@ -461,9 +471,9 @@ __global__ void attention_row_online_d128_kernel(
   __shared__ float l_smem;
   __shared__ float alpha_smem;
 
-  const float* q_base = q + (b * Hn + h) * T * D;
-  const float* k_base = k + (b * Hn + h) * T * D;
-  const float* v_base = v + (b * Hn + h) * T * D;
+  const float* q_base = q + (b * QH + qh) * T * D;
+  const float* k_base = k + (b * KVH + kvh) * T * D;
+  const float* v_base = v + (b * KVH + kvh) * T * D;
 
   for (int d = tid; d < D; d += blockDim.x) {
     q_smem[d] = q_base[qpos * D + d];
@@ -566,7 +576,7 @@ __global__ void attention_row_online_d128_kernel(
 
   for (int d = tid; d < D; d += blockDim.x) {
     const float value = l_smem > 0.0f ? acc_smem[d] / l_smem : 0.0f;
-    out[(b * T + qpos) * (Hn * D) + h * D + d] = value;
+    out[(b * T + qpos) * (QH * D) + qh * D + d] = value;
   }
 }
 
@@ -600,7 +610,8 @@ __global__ void attention_warp_tiled_d128_kernel(
     float* __restrict__ out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     float scale) {
 
   constexpr int D = 128;
@@ -611,8 +622,10 @@ __global__ void attention_warp_tiled_d128_kernel(
   const int warp_id = tid / 32;
   const int lane = tid % 32;
   const int q_block = blockIdx.x;
-  const int h = blockIdx.y;
+  const int qh = blockIdx.y;
   const int b = blockIdx.z;
+  const int group_size = QH / KVH;
+  const int kvh = qh / group_size;
   const int qi = warp_id;
   const int qpos = q_block * BLOCK_M + qi;
 
@@ -620,9 +633,9 @@ __global__ void attention_warp_tiled_d128_kernel(
   __shared__ float v_smem[BLOCK_N][D + 1];
   __shared__ float score_smem[BLOCK_M][BLOCK_N];
 
-  const float* q_base = q + (b * Hn + h) * T * D;
-  const float* k_base = k + (b * Hn + h) * T * D;
-  const float* v_base = v + (b * Hn + h) * T * D;
+  const float* q_base = q + (b * QH + qh) * T * D;
+  const float* k_base = k + (b * KVH + kvh) * T * D;
+  const float* v_base = v + (b * KVH + kvh) * T * D;
 
   const bool valid_q = qpos < T;
 
@@ -732,7 +745,7 @@ __global__ void attention_warp_tiled_d128_kernel(
 
   if (valid_q) {
     const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
-    const int out_base = (b * T + qpos) * (Hn * D) + h * D;
+    const int out_base = (b * T + qpos) * (QH * D) + qh * D;
     out[out_base + d0] = acc0 * inv_l;
     out[out_base + d1] = acc1 * inv_l;
     out[out_base + d2] = acc2 * inv_l;
@@ -747,7 +760,8 @@ void launch_warp_tiled_d128_candidate(
     Tensor& out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D) {
 
   if (D != 128) {
@@ -758,7 +772,7 @@ void launch_warp_tiled_d128_candidate(
   constexpr int BLOCK_N = 32;
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
 
-  dim3 grid((T + BLOCK_M - 1) / BLOCK_M, Hn, B);
+  dim3 grid((T + BLOCK_M - 1) / BLOCK_M, QH, B);
   dim3 block(128);
 
   attention_warp_tiled_d128_kernel<BLOCK_M, BLOCK_N>
@@ -769,7 +783,8 @@ void launch_warp_tiled_d128_candidate(
           out.data(),
           B,
           T,
-          Hn,
+          QH,
+      KVH,
           scale);
 }
 
@@ -796,10 +811,11 @@ void launch_naive_fallback(
     Tensor& out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D) {
 
-  dim3 grid(T, Hn, B);
+  dim3 grid(T, QH, B);
   const int threads = 256;
   const size_t smem = (threads + T) * sizeof(float);
 
@@ -810,7 +826,8 @@ void launch_naive_fallback(
       out.data(),
       B,
       T,
-      Hn,
+      QH,
+      KVH,
       D);
 }
 
@@ -823,14 +840,15 @@ void launch_row_online_d128_candidate(
     Tensor& out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D) {
 
   constexpr int BLOCK_N = 32;
   constexpr int MAX_D = 128;
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
 
-  dim3 grid(T, Hn, B);
+  dim3 grid(T, QH, B);
   dim3 block(128);
 
   attention_row_online_d128_kernel<BLOCK_N, MAX_D>
@@ -841,7 +859,8 @@ void launch_row_online_d128_candidate(
           out.data(),
           B,
           T,
-          Hn,
+          QH,
+      KVH,
           D,
           scale);
 }
@@ -854,13 +873,14 @@ void launch_tiled_online(
     Tensor& out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D) {
 
   constexpr int BLOCK_N = 32;
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
 
-  dim3 grid((T + BLOCK_M - 1) / BLOCK_M, Hn, B);
+  dim3 grid((T + BLOCK_M - 1) / BLOCK_M, QH, B);
   dim3 block(128);
 
   attention_tiled_online_kernel<BLOCK_M, BLOCK_N, MAX_D, USE_FLOAT4>
@@ -871,7 +891,8 @@ void launch_tiled_online(
           out.data(),
           B,
           T,
-          Hn,
+          QH,
+      KVH,
           D,
           scale);
 }
@@ -883,7 +904,8 @@ void dispatch_tiled_online_attention(
     Tensor& out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D) {
 
   const bool use_float4 =
@@ -903,57 +925,66 @@ void dispatch_tiled_online_attention(
    * - 未验证或 D>64 的 shape 回退到 naive fallback，保证正确性优先。
    */
   if (D == 128) {
-    if (T >= 128 || Hn >= 8) {
+    if (T >= 128 || QH >= 8) {
       log_attention_dispatch("warp_tiled_d128");
-      launch_warp_tiled_d128_candidate(q, k, v, out, B, T, Hn, D);
+      launch_warp_tiled_d128_candidate(q, k, v, out, B, T, QH,
+      KVH, D);
     } else {
       log_attention_dispatch("naive_fallback");
-      launch_naive_fallback(q, k, v, out, B, T, Hn, D);
+      launch_naive_fallback(q, k, v, out, B, T, QH,
+      KVH, D);
     }
     return;
   }
 
   if (T < 64 || D > 64) {
     log_attention_dispatch("naive_fallback");
-    launch_naive_fallback(q, k, v, out, B, T, Hn, D);
+    launch_naive_fallback(q, k, v, out, B, T, QH,
+      KVH, D);
     return;
   }
 
   /**
    * A40 v5 sweep 结果：
    *
-   * - heads=4,D=64: 64<=T<256 走 BM4，T>=256 走 BM8 更稳。
-   * - heads=8,D=64: 64<=T<128 走 BM4，128<=T<512 走 BM8，
+   * - q_heads=4,D=64: 64<=T<256 走 BM4，T>=256 走 BM8 更稳。
+   * - q_heads=8,D=64: 64<=T<128 走 BM4，128<=T<512 走 BM8，
    *   T>=512 走 BM16 更快。
    *
    * 因此只按少量区间调度，避免为每个单独 T 写硬编码。
    */
-  const bool prefer_bm16 = (Hn >= 8 && T >= 512);
-  const bool prefer_bm8 = (T >= 256) || (Hn >= 8 && T >= 128);
+  const bool prefer_bm16 = (QH >= 8 && T >= 512);
+  const bool prefer_bm8 = (T >= 256) || (QH >= 8 && T >= 128);
 
   if (prefer_bm16) {
     if (use_float4) {
       log_attention_dispatch("tiled_bm16_d64_float4");
-      launch_tiled_online<16, 64, true>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<16, 64, true>(q, k, v, out, B, T, QH,
+      KVH, D);
     } else {
       log_attention_dispatch("tiled_bm16_d64_scalar");
-      launch_tiled_online<16, 64, false>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<16, 64, false>(q, k, v, out, B, T, QH,
+      KVH, D);
     }
   } else if (prefer_bm8) {
     if (use_float4) {
       log_attention_dispatch("tiled_bm8_d64_float4");
-      launch_tiled_online<8, 128, true>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<8, 128, true>(q, k, v, out, B, T, QH,
+      KVH, D);
     } else {
       log_attention_dispatch("tiled_bm8_d64_scalar");
-      launch_tiled_online<8, 128, false>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<8, 128, false>(q, k, v, out, B, T, QH,
+      KVH, D);
     }
   } else {
     if (use_float4) {
       log_attention_dispatch("tiled_bm4_d64_float4");
-      launch_tiled_online<4, 128, true>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<4, 128, true>(q, k, v, out, B, T, QH,
+      KVH, D);
     } else {
       log_attention_dispatch("tiled_bm4_d64_scalar");
-      launch_tiled_online<4, 128, false>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<4, 128, false>(q, k, v, out, B, T, QH,
+      KVH, D);
     }
   }
 }
@@ -996,7 +1027,8 @@ void launch_checked_d64_tiled(
     Tensor& out,
     int B,
     int T,
-    int Hn,
+    int QH,
+    int KVH,
     int D,
     int block_m) {
   if (D > 64) {
@@ -1011,21 +1043,27 @@ void launch_checked_d64_tiled(
 
   if (block_m == 4) {
     if (use_float4) {
-      launch_tiled_online<4, 128, true>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<4, 128, true>(q, k, v, out, B, T, QH,
+      KVH, D);
     } else {
-      launch_tiled_online<4, 128, false>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<4, 128, false>(q, k, v, out, B, T, QH,
+      KVH, D);
     }
   } else if (block_m == 8) {
     if (use_float4) {
-      launch_tiled_online<8, 128, true>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<8, 128, true>(q, k, v, out, B, T, QH,
+      KVH, D);
     } else {
-      launch_tiled_online<8, 128, false>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<8, 128, false>(q, k, v, out, B, T, QH,
+      KVH, D);
     }
   } else if (block_m == 16) {
     if (use_float4) {
-      launch_tiled_online<16, 64, true>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<16, 64, true>(q, k, v, out, B, T, QH,
+      KVH, D);
     } else {
-      launch_tiled_online<16, 64, false>(q, k, v, out, B, T, Hn, D);
+      launch_tiled_online<16, 64, false>(q, k, v, out, B, T, QH,
+      KVH, D);
     }
   } else {
     throw std::runtime_error("unsupported tiled block_m");
@@ -1041,11 +1079,18 @@ void causal_attention_dispatch_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim) {
   validate_attention_out(q, k, v, out);
+  if (num_q_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0) {
+    throw std::runtime_error("attention requires positive q_heads, kv_heads and head_dim");
+  }
+  if (num_q_heads % num_kv_heads != 0) {
+    throw std::runtime_error("attention requires num_q_heads % num_kv_heads == 0");
+  }
   dispatch_tiled_online_attention(
-      q, k, v, out, B, T, num_heads, head_dim);
+      q, k, v, out, B, T, num_q_heads, num_kv_heads, head_dim);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1056,10 +1101,14 @@ void causal_attention_naive_fallback_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim) {
   validate_attention_out(q, k, v, out);
-  launch_naive_fallback(q, k, v, out, B, T, num_heads, head_dim);
+  if (num_q_heads % num_kv_heads != 0) {
+    throw std::runtime_error("attention requires num_q_heads % num_kv_heads == 0");
+  }
+  launch_naive_fallback(q, k, v, out, B, T, num_q_heads, num_kv_heads, head_dim);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1070,10 +1119,11 @@ void causal_attention_tiled_bm4_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim) {
   validate_attention_out(q, k, v, out);
-  launch_checked_d64_tiled(q, k, v, out, B, T, num_heads, head_dim, 4);
+  launch_checked_d64_tiled(q, k, v, out, B, T, num_q_heads, num_kv_heads, head_dim, 4);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1084,10 +1134,11 @@ void causal_attention_tiled_bm8_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim) {
   validate_attention_out(q, k, v, out);
-  launch_checked_d64_tiled(q, k, v, out, B, T, num_heads, head_dim, 8);
+  launch_checked_d64_tiled(q, k, v, out, B, T, num_q_heads, num_kv_heads, head_dim, 8);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1098,10 +1149,11 @@ void causal_attention_tiled_bm16_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim) {
   validate_attention_out(q, k, v, out);
-  launch_checked_d64_tiled(q, k, v, out, B, T, num_heads, head_dim, 16);
+  launch_checked_d64_tiled(q, k, v, out, B, T, num_q_heads, num_kv_heads, head_dim, 16);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1112,16 +1164,16 @@ void causal_attention_row_online_d128_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim) {
   validate_attention_out(q, k, v, out);
   if (head_dim != 128) {
     throw std::runtime_error("row_online_d128 wrapper requires head_dim == 128");
   }
-  launch_row_online_d128_candidate(q, k, v, out, B, T, num_heads, head_dim);
+  launch_row_online_d128_candidate(q, k, v, out, B, T, num_q_heads, num_kv_heads, head_dim);
   CHECK_CUDA(cudaGetLastError());
 }
-
 
 void causal_attention_warp_tiled_d128_cuda_forward_out(
     const Tensor& q,
@@ -1130,13 +1182,14 @@ void causal_attention_warp_tiled_d128_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim) {
   validate_attention_out(q, k, v, out);
   if (head_dim != 128) {
     throw std::runtime_error("warp_tiled_d128 wrapper requires head_dim == 128");
   }
-  launch_warp_tiled_d128_candidate(q, k, v, out, B, T, num_heads, head_dim);
+  launch_warp_tiled_d128_candidate(q, k, v, out, B, T, num_q_heads, num_kv_heads, head_dim);
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1146,9 +1199,10 @@ Tensor causal_attention_naive_cuda_forward(
     const Tensor& v,
     int B,
     int T,
-    int num_heads,
+    int num_q_heads,
+    int num_kv_heads,
     int head_dim) {
-  Tensor out({B * T, num_heads * head_dim}, DeviceType::CUDA);
+  Tensor out({B * T, num_q_heads * head_dim}, DeviceType::CUDA);
   causal_attention_dispatch_cuda_forward_out(
       q,
       k,
@@ -1156,7 +1210,8 @@ Tensor causal_attention_naive_cuda_forward(
       out,
       B,
       T,
-      num_heads,
+      num_q_heads,
+      num_kv_heads,
       head_dim);
   return out;
 }

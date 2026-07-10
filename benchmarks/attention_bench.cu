@@ -18,7 +18,8 @@ namespace {
 struct Config {
   int B = 1;
   int T = 128;
-  int Hn = 4;
+  int QH = 4;
+  int KVH = 4;
   int D = 64;
   int warmup = 20;
   int iters = 200;
@@ -42,6 +43,7 @@ using AttentionFn = void (*)(
     int,
     int,
     int,
+    int,
     int);
 
 void usage(const char* argv0) {
@@ -50,7 +52,8 @@ void usage(const char* argv0) {
       << "Options:\n"
       << "  --batch N      default 1\n"
       << "  --seq-len N    default 128\n"
-      << "  --heads N      default 4\n"
+      << "  --q-heads N    default 4\n"
+      << "  --kv-heads N   default 4\n"
       << "  --head-dim N   default 64\n"
       << "  --warmup N     default 20\n"
       << "  --iters N      default 200\n"
@@ -86,8 +89,10 @@ Config parse_args(int argc, char** argv) {
       cfg.B = parse_int(arg, need(arg));
     } else if (arg == "--seq-len") {
       cfg.T = parse_int(arg, need(arg));
-    } else if (arg == "--heads") {
-      cfg.Hn = parse_int(arg, need(arg));
+    } else if (arg == "--q-heads") {
+      cfg.QH = parse_int(arg, need(arg));
+    } else if (arg == "--kv-heads") {
+      cfg.KVH = parse_int(arg, need(arg));
     } else if (arg == "--head-dim") {
       cfg.D = parse_int(arg, need(arg));
     } else if (arg == "--warmup") {
@@ -106,9 +111,12 @@ Config parse_args(int argc, char** argv) {
     }
   }
 
-  if (cfg.B <= 0 || cfg.T <= 0 || cfg.Hn <= 0 || cfg.D <= 0 ||
+  if (cfg.B <= 0 || cfg.T <= 0 || cfg.QH <= 0 || cfg.KVH <= 0 || cfg.D <= 0 ||
       cfg.warmup < 0 || cfg.iters <= 0 || cfg.repeat <= 0) {
     throw std::runtime_error("shape values, iters, and repeat must be positive");
+  }
+  if (cfg.QH % cfg.KVH != 0) {
+    throw std::runtime_error("q_heads must be divisible by kv_heads");
   }
 
   return cfg;
@@ -155,7 +163,7 @@ float time_kernel_once(
     Tensor& out,
     const Config& cfg) {
   for (int i = 0; i < cfg.warmup; ++i) {
-    fn(q, k, v, out, cfg.B, cfg.T, cfg.Hn, cfg.D);
+    fn(q, k, v, out, cfg.B, cfg.T, cfg.QH, cfg.KVH, cfg.D);
   }
   CHECK_CUDA(cudaDeviceSynchronize());
 
@@ -166,7 +174,7 @@ float time_kernel_once(
 
   CHECK_CUDA(cudaEventRecord(start));
   for (int i = 0; i < cfg.iters; ++i) {
-    fn(q, k, v, out, cfg.B, cfg.T, cfg.Hn, cfg.D);
+    fn(q, k, v, out, cfg.B, cfg.T, cfg.QH, cfg.KVH, cfg.D);
   }
   CHECK_CUDA(cudaEventRecord(stop));
   CHECK_CUDA(cudaEventSynchronize(stop));
@@ -235,7 +243,9 @@ void print_csv(const Config& cfg, const BenchResult& result) {
   std::cout
       << cfg.B << ","
       << cfg.T << ","
-      << cfg.Hn << ","
+      << cfg.QH << ","
+      << cfg.KVH << ","
+      << (cfg.QH / cfg.KVH) << ","
       << cfg.D << ","
       << result.kernel << ",";
 
@@ -257,33 +267,38 @@ int main(int argc, char** argv) {
   try {
     CHECK_CUDA(cudaSetDevice(0));
     const Config cfg = parse_args(argc, argv);
-    const size_t qkv_numel =
-        static_cast<size_t>(cfg.B) * cfg.Hn * cfg.T * cfg.D;
+    const int group_size = cfg.QH / cfg.KVH;
+    const size_t q_numel =
+        static_cast<size_t>(cfg.B) * cfg.QH * cfg.T * cfg.D;
+    const size_t kv_numel =
+        static_cast<size_t>(cfg.B) * cfg.KVH * cfg.T * cfg.D;
 
     if (!cfg.csv) {
       std::cout
           << "Attention benchmark config: "
           << "B=" << cfg.B << " "
           << "T=" << cfg.T << " "
-          << "heads=" << cfg.Hn << " "
+          << "q_heads=" << cfg.QH << " "
+          << "kv_heads=" << cfg.KVH << " "
+          << "group_size=" << group_size << " "
           << "D=" << cfg.D << " "
           << "warmup=" << cfg.warmup << " "
           << "iters=" << cfg.iters << " "
           << "repeat=" << cfg.repeat << "\n";
     }
 
-    Tensor q({cfg.B, cfg.Hn, cfg.T, cfg.D}, DeviceType::CUDA);
-    Tensor k({cfg.B, cfg.Hn, cfg.T, cfg.D}, DeviceType::CUDA);
-    Tensor v({cfg.B, cfg.Hn, cfg.T, cfg.D}, DeviceType::CUDA);
-    Tensor ref({cfg.B * cfg.T, cfg.Hn * cfg.D}, DeviceType::CUDA);
-    Tensor out({cfg.B * cfg.T, cfg.Hn * cfg.D}, DeviceType::CUDA);
+    Tensor q({cfg.B, cfg.QH, cfg.T, cfg.D}, DeviceType::CUDA);
+    Tensor k({cfg.B, cfg.KVH, cfg.T, cfg.D}, DeviceType::CUDA);
+    Tensor v({cfg.B, cfg.KVH, cfg.T, cfg.D}, DeviceType::CUDA);
+    Tensor ref({cfg.B * cfg.T, cfg.QH * cfg.D}, DeviceType::CUDA);
+    Tensor out({cfg.B * cfg.T, cfg.QH * cfg.D}, DeviceType::CUDA);
 
-    q.from_host(random_vec(qkv_numel, 1));
-    k.from_host(random_vec(qkv_numel, 2));
-    v.from_host(random_vec(qkv_numel, 3));
+    q.from_host(random_vec(q_numel, 1));
+    k.from_host(random_vec(kv_numel, 2));
+    v.from_host(random_vec(kv_numel, 3));
 
     causal_attention_naive_fallback_cuda_forward_out(
-        q, k, v, ref, cfg.B, cfg.T, cfg.Hn, cfg.D);
+        q, k, v, ref, cfg.B, cfg.T, cfg.QH, cfg.KVH, cfg.D);
     CHECK_CUDA(cudaDeviceSynchronize());
     const std::vector<float> ref_host = ref.to_host();
 

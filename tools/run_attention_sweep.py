@@ -12,7 +12,9 @@ D128_T = [64, 128, 256, 512, 1024]
 FIELDS = [
     "B",
     "T",
-    "heads",
+    "q_heads",
+    "kv_heads",
+    "group_size",
     "D",
     "kernel",
     "avg_ms",
@@ -28,13 +30,14 @@ def parse_args():
     parser.add_argument("--output", required=True)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=200)
-    parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--q-heads", type=int, default=4)
+    parser.add_argument("--kv-heads", type=int, default=4)
     parser.add_argument("--head-dim", type=int, default=64)
     parser.add_argument("--batch", type=int, default=1)
     return parser.parse_args()
 
 
-def parse_csv_rows(stdout, expected_t, expected_heads, expected_d):
+def parse_csv_rows(stdout, expected_t, expected_q_heads, expected_kv_heads, expected_d):
     rows = []
     reader = csv.DictReader(stdout.splitlines(), fieldnames=FIELDS)
     for row in reader:
@@ -42,8 +45,12 @@ def parse_csv_rows(stdout, expected_t, expected_heads, expected_d):
             raise RuntimeError(f"unexpected CSV row fields: {row}")
         if int(row["T"]) != expected_t:
             raise RuntimeError(f"unexpected T in CSV row: {row}")
-        if int(row["heads"]) != expected_heads:
-            raise RuntimeError(f"unexpected heads in CSV row: {row}")
+        if int(row["q_heads"]) != expected_q_heads:
+            raise RuntimeError(f"unexpected q_heads in CSV row: {row}")
+        if int(row["kv_heads"]) != expected_kv_heads:
+            raise RuntimeError(f"unexpected kv_heads in CSV row: {row}")
+        if int(row["group_size"]) != expected_q_heads // expected_kv_heads:
+            raise RuntimeError(f"unexpected group_size in CSV row: {row}")
         if int(row["D"]) != expected_d:
             raise RuntimeError(f"unexpected D in CSV row: {row}")
         rows.append(row)
@@ -64,6 +71,9 @@ def main():
     if not binary.exists():
         print(f"error: binary not found: {binary}", file=sys.stderr)
         return 1
+    if args.q_heads <= 0 or args.kv_heads <= 0 or args.q_heads % args.kv_heads != 0:
+        print("error: q_heads must be positive and divisible by kv_heads", file=sys.stderr)
+        return 1
 
     if args.head_dim == 64:
         seq_lens = D64_T
@@ -82,7 +92,8 @@ def main():
             str(binary),
             "--batch", str(args.batch),
             "--seq-len", str(t),
-            "--heads", str(args.heads),
+            "--q-heads", str(args.q_heads),
+            "--kv-heads", str(args.kv_heads),
             "--head-dim", str(args.head_dim),
             "--warmup", str(args.warmup),
             "--iters", str(args.iters),
@@ -103,7 +114,7 @@ def main():
         if proc.stderr.strip():
             print(proc.stderr, file=sys.stderr)
         try:
-            rows = parse_csv_rows(proc.stdout, t, args.heads, args.head_dim)
+            rows = parse_csv_rows(proc.stdout, t, args.q_heads, args.kv_heads, args.head_dim)
         except Exception as exc:
             print(f"error: failed to parse benchmark output for T={t}: {exc}", file=sys.stderr)
             print(proc.stdout, file=sys.stderr)
