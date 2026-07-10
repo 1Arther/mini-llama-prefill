@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
@@ -21,6 +22,16 @@ struct Config {
   int D = 64;
   int warmup = 20;
   int iters = 200;
+  int repeat = 3;
+  bool csv = false;
+};
+
+struct BenchResult {
+  std::string kernel;
+  bool supported = true;
+  float avg_ms = 0.0f;
+  float max_abs_error = 0.0f;
+  float speedup_vs_naive = 0.0f;
 };
 
 using AttentionFn = void (*)(
@@ -42,7 +53,9 @@ void usage(const char* argv0) {
       << "  --heads N      default 4\n"
       << "  --head-dim N   default 64\n"
       << "  --warmup N     default 20\n"
-      << "  --iters N      default 200\n";
+      << "  --iters N      default 200\n"
+      << "  --repeat N     full benchmark repeats, default 3\n"
+      << "  --csv          print machine-readable CSV rows only\n";
 }
 
 int parse_int(const std::string& name, const std::string& value) {
@@ -81,6 +94,10 @@ Config parse_args(int argc, char** argv) {
       cfg.warmup = parse_int(arg, need(arg));
     } else if (arg == "--iters") {
       cfg.iters = parse_int(arg, need(arg));
+    } else if (arg == "--repeat") {
+      cfg.repeat = parse_int(arg, need(arg));
+    } else if (arg == "--csv") {
+      cfg.csv = true;
     } else if (arg == "--help") {
       usage(argv[0]);
       std::exit(0);
@@ -90,8 +107,8 @@ Config parse_args(int argc, char** argv) {
   }
 
   if (cfg.B <= 0 || cfg.T <= 0 || cfg.Hn <= 0 || cfg.D <= 0 ||
-      cfg.warmup < 0 || cfg.iters <= 0) {
-    throw std::runtime_error("all shape values and iters must be positive");
+      cfg.warmup < 0 || cfg.iters <= 0 || cfg.repeat <= 0) {
+    throw std::runtime_error("shape values, iters, and repeat must be positive");
   }
 
   return cfg;
@@ -118,7 +135,19 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
   return max_abs;
 }
 
-float time_kernel(
+float median(std::vector<float> values) {
+  if (values.empty()) {
+    throw std::runtime_error("cannot compute median of empty vector");
+  }
+  std::sort(values.begin(), values.end());
+  const size_t mid = values.size() / 2;
+  if (values.size() % 2 == 1) {
+    return values[mid];
+  }
+  return 0.5f * (values[mid - 1] + values[mid]);
+}
+
+float time_kernel_once(
     AttentionFn fn,
     const Tensor& q,
     const Tensor& k,
@@ -150,25 +179,76 @@ float time_kernel(
   return ms / static_cast<float>(cfg.iters);
 }
 
-void print_result(
-    const std::string& kernel,
-    float avg_ms,
-    float max_abs_error,
+BenchResult bench_kernel(
+    const std::string& name,
+    AttentionFn fn,
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& out,
+    const std::vector<float>& ref_host,
+    const Config& cfg,
     float naive_ms) {
+  std::vector<float> samples;
+  samples.reserve(static_cast<size_t>(cfg.repeat));
+
+  for (int r = 0; r < cfg.repeat; ++r) {
+    out.fill(0.0f);
+    samples.push_back(time_kernel_once(fn, q, k, v, out, cfg));
+  }
+  CHECK_CUDA(cudaDeviceSynchronize());
+
+  BenchResult result;
+  result.kernel = name;
+  result.avg_ms = median(samples);
+  result.max_abs_error = max_abs_diff(ref_host, out.to_host());
+  result.speedup_vs_naive = naive_ms > 0.0f ? naive_ms / result.avg_ms : 0.0f;
+  return result;
+}
+
+BenchResult unsupported(const std::string& name) {
+  BenchResult result;
+  result.kernel = name;
+  result.supported = false;
+  return result;
+}
+
+void print_human(const BenchResult& result) {
+  if (!result.supported) {
+    std::cout
+        << std::left << std::setw(24) << result.kernel
+        << " avg_ms=N/A max_abs_error=N/A speedup_vs_naive=N/A\n";
+    return;
+  }
+
   std::cout
-      << std::left << std::setw(24) << kernel
-      << " avg_ms=" << std::fixed << std::setprecision(6) << avg_ms
+      << std::left << std::setw(24) << result.kernel
+      << " avg_ms=" << std::fixed << std::setprecision(6) << result.avg_ms
       << " max_abs_error=" << std::scientific << std::setprecision(6)
-      << max_abs_error
+      << result.max_abs_error
       << " speedup_vs_naive=" << std::fixed << std::setprecision(3)
-      << (naive_ms > 0.0f ? naive_ms / avg_ms : 0.0f)
+      << result.speedup_vs_naive
       << "x\n";
 }
 
-void print_na(const std::string& kernel) {
+void print_csv(const Config& cfg, const BenchResult& result) {
   std::cout
-      << std::left << std::setw(24) << kernel
-      << " avg_ms=N/A max_abs_error=N/A speedup_vs_naive=N/A\n";
+      << cfg.B << ","
+      << cfg.T << ","
+      << cfg.Hn << ","
+      << cfg.D << ","
+      << result.kernel << ",";
+
+  if (!result.supported) {
+    std::cout << "N/A,N/A,N/A,false\n";
+    return;
+  }
+
+  std::cout
+      << std::fixed << std::setprecision(6) << result.avg_ms << ","
+      << std::scientific << std::setprecision(6) << result.max_abs_error << ","
+      << std::fixed << std::setprecision(3) << result.speedup_vs_naive << ","
+      << "true\n";
 }
 
 }  // namespace
@@ -179,14 +259,18 @@ int main(int argc, char** argv) {
     const Config cfg = parse_args(argc, argv);
     const size_t qkv_numel =
         static_cast<size_t>(cfg.B) * cfg.Hn * cfg.T * cfg.D;
-    std::cout
-        << "Attention benchmark config: "
-        << "B=" << cfg.B << " "
-        << "T=" << cfg.T << " "
-        << "heads=" << cfg.Hn << " "
-        << "D=" << cfg.D << " "
-        << "warmup=" << cfg.warmup << " "
-        << "iters=" << cfg.iters << "\n";
+
+    if (!cfg.csv) {
+      std::cout
+          << "Attention benchmark config: "
+          << "B=" << cfg.B << " "
+          << "T=" << cfg.T << " "
+          << "heads=" << cfg.Hn << " "
+          << "D=" << cfg.D << " "
+          << "warmup=" << cfg.warmup << " "
+          << "iters=" << cfg.iters << " "
+          << "repeat=" << cfg.repeat << "\n";
+    }
 
     Tensor q({cfg.B, cfg.Hn, cfg.T, cfg.D}, DeviceType::CUDA);
     Tensor k({cfg.B, cfg.Hn, cfg.T, cfg.D}, DeviceType::CUDA);
@@ -203,47 +287,93 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaDeviceSynchronize());
     const std::vector<float> ref_host = ref.to_host();
 
-    const float naive_ms = time_kernel(
+    std::vector<BenchResult> results;
+    results.reserve(7);
+
+    BenchResult naive = bench_kernel(
+        "naive_fallback",
         causal_attention_naive_fallback_cuda_forward_out,
         q,
         k,
         v,
         out,
-        cfg);
-    CHECK_CUDA(cudaDeviceSynchronize());
-    print_result(
-        "naive_fallback",
-        naive_ms,
-        max_abs_diff(ref_host, out.to_host()),
-        naive_ms);
+        ref_host,
+        cfg,
+        0.0f);
+    naive.speedup_vs_naive = 1.0f;
+    results.push_back(naive);
 
-    auto bench = [&](const std::string& name, AttentionFn fn) {
-      out.fill(0.0f);
-      const float avg_ms = time_kernel(fn, q, k, v, out, cfg);
-      CHECK_CUDA(cudaDeviceSynchronize());
-      print_result(
-          name,
-          avg_ms,
-          max_abs_diff(ref_host, out.to_host()),
-          naive_ms);
-    };
+    const float naive_ms = naive.avg_ms;
 
-    bench("default_dispatch", causal_attention_dispatch_cuda_forward_out);
+    results.push_back(bench_kernel(
+        "default_dispatch",
+        causal_attention_dispatch_cuda_forward_out,
+        q,
+        k,
+        v,
+        out,
+        ref_host,
+        cfg,
+        naive_ms));
 
     if (cfg.D <= 64) {
-      bench("tiled_bm4", causal_attention_tiled_bm4_cuda_forward_out);
-      bench("tiled_bm8", causal_attention_tiled_bm8_cuda_forward_out);
-      bench("tiled_bm16", causal_attention_tiled_bm16_cuda_forward_out);
+      results.push_back(bench_kernel(
+          "tiled_bm4",
+          causal_attention_tiled_bm4_cuda_forward_out,
+          q,
+          k,
+          v,
+          out,
+          ref_host,
+          cfg,
+          naive_ms));
+      results.push_back(bench_kernel(
+          "tiled_bm8",
+          causal_attention_tiled_bm8_cuda_forward_out,
+          q,
+          k,
+          v,
+          out,
+          ref_host,
+          cfg,
+          naive_ms));
+      results.push_back(bench_kernel(
+          "tiled_bm16",
+          causal_attention_tiled_bm16_cuda_forward_out,
+          q,
+          k,
+          v,
+          out,
+          ref_host,
+          cfg,
+          naive_ms));
     } else {
-      print_na("tiled_bm4");
-      print_na("tiled_bm8");
-      print_na("tiled_bm16");
+      results.push_back(unsupported("tiled_bm4"));
+      results.push_back(unsupported("tiled_bm8"));
+      results.push_back(unsupported("tiled_bm16"));
     }
 
     if (cfg.D == 128) {
-      bench("row_online_d128", causal_attention_row_online_d128_cuda_forward_out);
+      results.push_back(bench_kernel(
+          "row_online_d128",
+          causal_attention_row_online_d128_cuda_forward_out,
+          q,
+          k,
+          v,
+          out,
+          ref_host,
+          cfg,
+          naive_ms));
     } else {
-      print_na("row_online_d128");
+      results.push_back(unsupported("row_online_d128"));
+    }
+
+    for (const BenchResult& result : results) {
+      if (cfg.csv) {
+        print_csv(cfg, result);
+      } else {
+        print_human(result);
+      }
     }
 
     return 0;
