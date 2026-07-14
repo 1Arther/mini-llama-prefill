@@ -206,11 +206,12 @@ TransformerBlockLayer::TransformerBlockLayer(
       false,
       cfg_.device);
 
-  decode_scores_workspace_ = Tensor(
-      {cfg_.batch, cfg_.num_q_heads, max_seq_len_},
-      cfg_.device);
-  decode_probs_workspace_ = Tensor(
-      {cfg_.batch, cfg_.num_q_heads, max_seq_len_},
+  decode_attention_workspace_ = DecodeAttentionWorkspace(
+      cfg_.batch,
+      cfg_.num_q_heads,
+      max_seq_len_,
+      head_dim,
+      128,
       cfg_.device);
 }
 
@@ -395,8 +396,12 @@ TransformerBlockLayer::forward_decode(Tensor input, KVCache& cache) {
       qkv_split.q,
       cache.key(),
       cache.value(),
-      decode_scores_workspace_,
-      decode_probs_workspace_,
+      DecodeAttentionWorkspaceView{
+          decode_attention_workspace_.scores(),
+          decode_attention_workspace_.probs(),
+          decode_attention_workspace_.partial_max(),
+          decode_attention_workspace_.partial_sum(),
+          decode_attention_workspace_.partial_acc()},
       B,
       new_cache_len,
       cache.max_seq_len(),

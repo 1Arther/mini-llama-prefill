@@ -1,5 +1,6 @@
 #pragma once
 
+#include "decode_attention_workspace.h"
 #include "tensor.h"
 
 /**
@@ -348,13 +349,43 @@ void gqa_decode_attention_fused_subgroup_cuda_forward_out(
     int num_kv_heads,
     int head_dim);
 
-/** @brief GQA Decode Attention 默认 dispatch，输出 [B, QH, D]。 */
+/** @brief GQA Decode Attention Split-KV，两 kernel：partial + merge。 */
+void gqa_decode_attention_split_kv_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k_cache,
+    const Tensor& v_cache,
+    Tensor& partial_max,
+    Tensor& partial_sum,
+    Tensor& partial_acc,
+    Tensor& out,
+    int B,
+    int cache_len,
+    int max_seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int split_size);
+
+/** @brief benchmark 专用：默认 GQA Decode Attention dispatch 的 out 版本。 */
+void gqa_decode_attention_dispatch_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k_cache,
+    const Tensor& v_cache,
+    DecodeAttentionWorkspaceView workspace,
+    Tensor& out,
+    int B,
+    int cache_len,
+    int max_seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim);
+
+/** @brief GQA Decode Attention 默认 dispatch，输出 [B, QH*D]。 */
 Tensor gqa_decode_attention_cuda_forward(
     const Tensor& q,
     const Tensor& k_cache,
     const Tensor& v_cache,
-    Tensor& scores_workspace,
-    Tensor& probs_workspace,
+    DecodeAttentionWorkspaceView workspace,
     int B,
     int cache_len,
     int max_seq_len,

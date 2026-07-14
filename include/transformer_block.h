@@ -1,6 +1,7 @@
 #pragma once
 
 #include "layer.h"
+#include "decode_attention_workspace.h"
 #include "kv_cache.h"
 #include "ops.h"
 
@@ -457,18 +458,12 @@ private:
     Tensor rope_sin_cache_;
 
     /**
-     * @brief Decode 三段式 attention 复用的 scores workspace。
+     * @brief Decode Attention 持久化 workspace。
      *
-     * shape: [B, QH, max_seq_len]
+     * three-stage 复用 scores/probs；Split-KV 复用 partial_max /
+     * partial_sum / partial_acc。构造 Block 时一次性分配。
      */
-    Tensor decode_scores_workspace_;
-
-    /**
-     * @brief Decode 三段式 attention 复用的 probs workspace。
-     *
-     * shape: [B, QH, max_seq_len]
-     */
-    Tensor decode_probs_workspace_;
+    DecodeAttentionWorkspace decode_attention_workspace_;
 
     /**
      * @brief RoPE cache 覆盖的最大 position 数。

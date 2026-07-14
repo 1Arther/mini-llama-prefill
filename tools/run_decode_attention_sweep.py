@@ -7,10 +7,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-CACHE_LENS = [1, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+CACHE_LENS = [1, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
 FIELDS = [
     "B", "cache_len", "max_seq_len", "q_heads", "kv_heads", "group_size", "D",
-    "kernel", "avg_us", "max_abs_error", "speedup_vs_three_stage", "supported",
+    "kernel", "split_size", "num_splits", "avg_us", "max_abs_error",
+    "speedup_vs_three_stage", "supported",
 ]
 
 
@@ -19,10 +20,11 @@ def parse_args():
     p.add_argument("--binary", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--batch", type=int, default=1)
-    p.add_argument("--max-seq-len", type=int, default=8192)
+    p.add_argument("--max-seq-len", type=int, default=16384)
     p.add_argument("--q-heads", type=int, required=True)
     p.add_argument("--kv-heads", type=int, required=True)
     p.add_argument("--head-dim", type=int, required=True)
+    p.add_argument("--split-sizes", default="128,256,512,1024,2048")
     p.add_argument("--warmup", type=int, default=20)
     p.add_argument("--iters", type=int, default=200)
     p.add_argument("--repeat", type=int, default=3)
@@ -75,6 +77,7 @@ def main():
             "--q-heads", str(args.q_heads),
             "--kv-heads", str(args.kv_heads),
             "--head-dim", str(args.head_dim),
+            "--split-sizes", args.split_sizes,
             "--warmup", str(args.warmup),
             "--iters", str(args.iters),
             "--repeat", str(args.repeat),

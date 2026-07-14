@@ -74,6 +74,13 @@ void log_decode_dispatch(const char* name) {
   }
 }
 
+void log_decode_dispatch_split(int split_size, int num_splits) {
+  if (should_log_decode_dispatch()) {
+    std::cerr << "decode attention dispatch: split_kv split_size="
+              << split_size << " num_splits=" << num_splits << "\n";
+  }
+}
+
 __global__ void decode_qk_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_cache,
@@ -288,6 +295,253 @@ __global__ void decode_fused_subgroup_kernel(
   }
 }
 
+
+
+__global__ void decode_split_kv_partial_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    float* __restrict__ partial_max,
+    float* __restrict__ partial_sum,
+    float* __restrict__ partial_acc,
+    int B,
+    int cache_len,
+    int max_seq_len,
+    int QH,
+    int KVH,
+    int D,
+    int split_size,
+    int max_num_splits,
+    float scale) {
+  const int split_id = blockIdx.x;
+  const int qh = blockIdx.y;
+  const int b = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int token_lane = tid % kLanesPerToken;
+  const int tile_token = tid / kLanesPerToken;
+
+  const int split_start = split_id * split_size;
+  const int split_end = min(split_start + split_size, cache_len);
+  const int group_size = QH / KVH;
+  const int kvh = qh / group_size;
+  const long long q_base = (static_cast<long long>(b) * QH + qh) * D;
+  const long long partial_base = (static_cast<long long>(b) * QH + qh) * max_num_splits + split_id;
+  const long long acc_base = partial_base * D;
+
+  __shared__ float score_smem[kFusedBlockN];
+  __shared__ float prob_smem[kFusedBlockN];
+  __shared__ float m_smem;
+  __shared__ float l_smem;
+  __shared__ float alpha_smem;
+
+  float acc = 0.0f;
+  if (tid == 0) {
+    m_smem = -CUDART_INF_F;
+    l_smem = 0.0f;
+    alpha_smem = 0.0f;
+  }
+  __syncthreads();
+
+  for (int tile_start = split_start; tile_start < split_end; tile_start += kFusedBlockN) {
+    const int s = tile_start + tile_token;
+    float partial = 0.0f;
+    if (tile_token < kFusedBlockN && s < split_end) {
+      const long long k_base = ((static_cast<long long>(b) * KVH + kvh) * max_seq_len + s) * D;
+      for (int d = token_lane; d < D; d += kLanesPerToken) {
+        partial += q[q_base + d] * k_cache[k_base + d];
+      }
+    }
+    for (int offset = 2; offset > 0; offset >>= 1) {
+      partial += __shfl_down_sync(0xffffffffu, partial, offset, kLanesPerToken);
+    }
+    if (token_lane == 0) {
+      score_smem[tile_token] = (s < split_end) ? partial * scale : -CUDART_INF_F;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      float tile_max = -CUDART_INF_F;
+      for (int j = 0; j < kFusedBlockN; ++j) {
+        tile_max = fmaxf(tile_max, score_smem[j]);
+      }
+      const float m_old = m_smem;
+      const float l_old = l_smem;
+      const float m_new = fmaxf(m_old, tile_max);
+      const float alpha = (m_old == -CUDART_INF_F) ? 0.0f : expf(m_old - m_new);
+      float tile_sum = 0.0f;
+      for (int j = 0; j < kFusedBlockN; ++j) {
+        float p = 0.0f;
+        if (score_smem[j] != -CUDART_INF_F) {
+          p = expf(score_smem[j] - m_new);
+        }
+        prob_smem[j] = p;
+        tile_sum += p;
+      }
+      m_smem = m_new;
+      l_smem = alpha * l_old + tile_sum;
+      alpha_smem = alpha;
+    }
+    __syncthreads();
+
+    if (tid < D) {
+      float next = acc * alpha_smem;
+      for (int j = 0; j < kFusedBlockN; ++j) {
+        const int key = tile_start + j;
+        if (key < split_end) {
+          const long long v_idx = ((static_cast<long long>(b) * KVH + kvh) * max_seq_len + key) * D + tid;
+          next += prob_smem[j] * v_cache[v_idx];
+        }
+      }
+      acc = next;
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    partial_max[partial_base] = m_smem;
+    partial_sum[partial_base] = l_smem;
+  }
+  if (tid < D) {
+    partial_acc[acc_base + tid] = acc;
+  }
+}
+
+__global__ void decode_split_kv_merge_kernel(
+    const float* __restrict__ partial_max,
+    const float* __restrict__ partial_sum,
+    const float* __restrict__ partial_acc,
+    float* __restrict__ out,
+    int B,
+    int QH,
+    int D,
+    int num_splits,
+    int max_num_splits) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (row >= B * QH) {
+    return;
+  }
+
+  __shared__ float reduce_smem[kFusedThreads];
+  __shared__ float global_max_smem;
+  __shared__ float global_sum_smem;
+
+  const long long split_base = static_cast<long long>(row) * max_num_splits;
+  float local_max = -CUDART_INF_F;
+  for (int split = tid; split < num_splits; split += blockDim.x) {
+    local_max = fmaxf(local_max, partial_max[split_base + split]);
+  }
+  reduce_smem[tid] = local_max;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      reduce_smem[tid] = fmaxf(reduce_smem[tid], reduce_smem[tid + stride]);
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    global_max_smem = reduce_smem[0];
+  }
+  __syncthreads();
+
+  float local_sum = 0.0f;
+  for (int split = tid; split < num_splits; split += blockDim.x) {
+    local_sum += expf(partial_max[split_base + split] - global_max_smem) *
+                 partial_sum[split_base + split];
+  }
+  reduce_smem[tid] = local_sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      reduce_smem[tid] += reduce_smem[tid + stride];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    global_sum_smem = reduce_smem[0];
+  }
+  __syncthreads();
+
+  if (tid < D) {
+    float acc = 0.0f;
+    for (int split = 0; split < num_splits; ++split) {
+      const float weight = expf(partial_max[split_base + split] - global_max_smem);
+      const long long acc_idx = (split_base + split) * D + tid;
+      acc += weight * partial_acc[acc_idx];
+    }
+    const float inv_sum = global_sum_smem > 0.0f ? 1.0f / global_sum_smem : 0.0f;
+    out[static_cast<long long>(row) * D + tid] = acc * inv_sum;
+  }
+}
+
+void validate_split_workspace(
+    const Tensor& partial_max,
+    const Tensor& partial_sum,
+    const Tensor& partial_acc,
+    int B,
+    int QH,
+    int D,
+    int num_splits,
+    int* max_num_splits_out) {
+  assert_cuda_tensor(partial_max);
+  assert_cuda_tensor(partial_sum);
+  assert_cuda_tensor(partial_acc);
+  const long long rows = static_cast<long long>(B) * QH;
+  if (partial_max.numel() == 0 || partial_sum.numel() == 0 || partial_acc.numel() == 0) {
+    throw std::runtime_error("split-kv decode attention: empty workspace");
+  }
+  if (static_cast<long long>(partial_max.numel()) != static_cast<long long>(partial_sum.numel())) {
+    throw std::runtime_error("split-kv decode attention: partial max/sum size mismatch");
+  }
+  if (static_cast<long long>(partial_max.numel()) % rows != 0) {
+    throw std::runtime_error("split-kv decode attention: partial workspace rows mismatch");
+  }
+  const int max_num_splits = static_cast<int>(static_cast<long long>(partial_max.numel()) / rows);
+  if (num_splits > max_num_splits) {
+    throw std::runtime_error("split-kv decode attention: num_splits exceeds workspace capacity");
+  }
+  const long long acc_numel = rows * max_num_splits * D;
+  if (static_cast<long long>(partial_acc.numel()) != acc_numel) {
+    throw std::runtime_error("split-kv decode attention: partial_acc size mismatch");
+  }
+  *max_num_splits_out = max_num_splits;
+}
+
+int ceil_div_int(int a, int b) {
+  return (a + b - 1) / b;
+}
+
+bool supports_split_kv(int D) {
+  return D == 64 || D == 128;
+}
+
+int default_split_size_for(int D, int cache_len, int QH, int B) {
+  if (D == 64) {
+    if (B > 1) {
+      if (cache_len >= 16384) {
+        return 512;
+      }
+      if (cache_len >= 8192) {
+        return 256;
+      }
+    }
+    return cache_len >= 16384 ? 256 : 128;
+  }
+  if (QH >= 32) {
+    if (cache_len >= 16384) {
+      return 1024;
+    }
+    if (cache_len >= 8192) {
+      return 512;
+    }
+    if (cache_len >= 4096) {
+      return 256;
+    }
+    return 128;
+  }
+  return cache_len >= 16384 ? 256 : 128;
+}
+
 bool supports_fused_subgroup(int D) {
   return D == 64 || D == 128;
 }
@@ -350,12 +604,93 @@ void gqa_decode_attention_fused_subgroup_cuda_forward_out(
   CHECK_CUDA(cudaGetLastError());
 }
 
+void gqa_decode_attention_split_kv_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k_cache,
+    const Tensor& v_cache,
+    Tensor& partial_max,
+    Tensor& partial_sum,
+    Tensor& partial_acc,
+    Tensor& out,
+    int B,
+    int cache_len,
+    int max_seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int split_size) {
+  validate_decode_attention(q, k_cache, v_cache, out, B, cache_len, max_seq_len,
+                            num_q_heads, num_kv_heads, head_dim);
+  if (!supports_split_kv(head_dim)) {
+    throw std::runtime_error("split-kv decode attention supports D=64 or D=128");
+  }
+  if (split_size <= 0) {
+    throw std::runtime_error("split-kv decode attention: split_size must be positive");
+  }
+  const int num_splits = ceil_div_int(cache_len, split_size);
+  int max_num_splits = 0;
+  validate_split_workspace(
+      partial_max, partial_sum, partial_acc,
+      B, num_q_heads, head_dim, num_splits, &max_num_splits);
+
+  const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  dim3 partial_grid(num_splits, num_q_heads, B);
+  decode_split_kv_partial_kernel<<<partial_grid, kFusedThreads>>>(
+      q.data(), k_cache.data(), v_cache.data(),
+      partial_max.data(), partial_sum.data(), partial_acc.data(),
+      B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim,
+      split_size, max_num_splits, scale);
+  CHECK_CUDA(cudaGetLastError());
+
+  decode_split_kv_merge_kernel<<<B * num_q_heads, kFusedThreads>>>(
+      partial_max.data(), partial_sum.data(), partial_acc.data(), out.data(),
+      B, num_q_heads, head_dim, num_splits, max_num_splits);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+void gqa_decode_attention_dispatch_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k_cache,
+    const Tensor& v_cache,
+    DecodeAttentionWorkspaceView workspace,
+    Tensor& out,
+    int B,
+    int cache_len,
+    int max_seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim) {
+  if (supports_fused_subgroup(head_dim) && cache_len <= 128) {
+    log_decode_dispatch("fused_subgroup");
+    gqa_decode_attention_fused_subgroup_cuda_forward_out(
+        q, k_cache, v_cache, out, B, cache_len, max_seq_len,
+        num_q_heads, num_kv_heads, head_dim);
+    return;
+  }
+
+  const int split_size = default_split_size_for(head_dim, cache_len, num_q_heads, B);
+  const int num_splits = split_size > 0 ? ceil_div_int(cache_len, split_size) : 0;
+  if (supports_split_kv(head_dim) && cache_len >= 256 && num_splits > 1) {
+    log_decode_dispatch_split(split_size, num_splits);
+    gqa_decode_attention_split_kv_cuda_forward_out(
+        q, k_cache, v_cache,
+        workspace.partial_max, workspace.partial_sum, workspace.partial_acc,
+        out, B, cache_len, max_seq_len, num_q_heads, num_kv_heads,
+        head_dim, split_size);
+    return;
+  }
+
+  log_decode_dispatch("three_stage");
+  gqa_decode_attention_three_stage_cuda_forward_out(
+      q, k_cache, v_cache, workspace.scores, workspace.probs, out,
+      B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim);
+}
+
 Tensor gqa_decode_attention_cuda_forward(
     const Tensor& q,
     const Tensor& k_cache,
     const Tensor& v_cache,
-    Tensor& scores_workspace,
-    Tensor& probs_workspace,
+    DecodeAttentionWorkspaceView workspace,
     int B,
     int cache_len,
     int max_seq_len,
@@ -363,16 +698,8 @@ Tensor gqa_decode_attention_cuda_forward(
     int num_kv_heads,
     int head_dim) {
   Tensor out({B, num_q_heads * head_dim}, DeviceType::CUDA);
-  if (supports_fused_subgroup(head_dim) && cache_len <= 128) {
-    log_decode_dispatch("fused_subgroup");
-    gqa_decode_attention_fused_subgroup_cuda_forward_out(
-        q, k_cache, v_cache, out, B, cache_len, max_seq_len,
-        num_q_heads, num_kv_heads, head_dim);
-  } else {
-    log_decode_dispatch("three_stage");
-    gqa_decode_attention_three_stage_cuda_forward_out(
-        q, k_cache, v_cache, scores_workspace, probs_workspace, out,
-        B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim);
-  }
+  gqa_decode_attention_dispatch_cuda_forward_out(
+      q, k_cache, v_cache, workspace, out,
+      B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim);
   return out;
 }

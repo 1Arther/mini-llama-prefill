@@ -17,6 +17,7 @@ add_library(mini_llama_core
   src/cuda_context.cpp
   src/transformer_block.cpp
   src/kv_cache.cpp
+  src/decode_attention_workspace.cpp
   src/gemm_cuda.cu
   src/residual_add_cuda.cu
   src/rmsnorm_cuda.cu
@@ -82,3 +83,23 @@ add_test(
   NAME decode_error_cases
   COMMAND $<TARGET_FILE:decode_error_cases>
 )
+
+
+add_test(
+  NAME split_kv_correctness_smoke
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/tests/run_split_kv_correctness.py
+          $<TARGET_FILE:decode_attention_bench>
+          --smoke
+)
+
+add_test(
+  NAME split_kv_correctness_all
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/tests/run_split_kv_correctness.py
+          $<TARGET_FILE:decode_attention_bench>
+          --all
+          --warmup 1
+          --iters 3
+)
+set_tests_properties(split_kv_correctness_all PROPERTIES TIMEOUT 600)
