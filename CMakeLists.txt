@@ -16,11 +16,14 @@ add_library(mini_llama_core
   src/network.cpp
   src/cuda_context.cpp
   src/transformer_block.cpp
+  src/kv_cache.cpp
   src/gemm_cuda.cu
   src/residual_add_cuda.cu
   src/rmsnorm_cuda.cu
   src/attn_layout_transform_cuda.cu
   src/rope_cuda.cu
+  src/kv_cache_cuda.cu
+  src/gqa_decode_attention_cuda.cu
   src/attention_cuda.cu
   src/swiglu_cuda.cu
 )
@@ -31,8 +34,17 @@ target_link_libraries(mini_llama_core PUBLIC CUDA::cudart CUDA::cublas)
 add_executable(block_prefill src/main.cpp)
 target_link_libraries(block_prefill PRIVATE mini_llama_core)
 
+add_executable(block_prefill_decode src/decode_main.cpp)
+target_link_libraries(block_prefill_decode PRIVATE mini_llama_core)
+
 add_executable(attention_bench benchmarks/attention_bench.cu)
 target_link_libraries(attention_bench PRIVATE mini_llama_core)
+
+add_executable(decode_attention_bench benchmarks/decode_attention_bench.cu)
+target_link_libraries(decode_attention_bench PRIVATE mini_llama_core)
+
+add_executable(decode_error_cases tests/decode_error_cases.cpp)
+target_link_libraries(decode_error_cases PRIVATE mini_llama_core)
 
 add_test(
   NAME block_correctness_smoke
@@ -48,4 +60,25 @@ add_test(
           ${CMAKE_SOURCE_DIR}/tests/run_block_correctness.py
           $<TARGET_FILE:block_prefill>
           --all
+)
+
+add_test(
+  NAME decode_correctness_smoke
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/tests/run_decode_correctness.py
+          $<TARGET_FILE:block_prefill_decode>
+          --smoke
+)
+
+add_test(
+  NAME decode_correctness_all
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/tests/run_decode_correctness.py
+          $<TARGET_FILE:block_prefill_decode>
+          --all
+)
+
+add_test(
+  NAME decode_error_cases
+  COMMAND $<TARGET_FILE:decode_error_cases>
 )

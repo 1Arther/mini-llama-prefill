@@ -179,6 +179,25 @@ void rope_qk_cuda_inplace(
     int rotary_dim,
     int position_offset = 0);
 
+
+/**
+ * @brief 将 RoPE 后的 K 和 V 写入统一 KV Cache。
+ *
+ * 输入 K/V: [B, KVH, T, D]
+ * Cache:    [B, KVH, max_seq_len, D]
+ */
+void kv_cache_write_prefill_cuda(
+    const Tensor& k,
+    const Tensor& v,
+    Tensor& k_cache,
+    Tensor& v_cache,
+    int B,
+    int T,
+    int num_kv_heads,
+    int head_dim,
+    int max_seq_len,
+    int position_offset);
+
 /**
  * @brief 朴素 causal attention baseline。
  *
@@ -296,6 +315,49 @@ void causal_attention_warp_tiled_d128_cuda_forward_out(
     Tensor& out,
     int B,
     int T,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim);
+
+
+/** @brief GQA Decode Attention 三段式 baseline。 */
+void gqa_decode_attention_three_stage_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k_cache,
+    const Tensor& v_cache,
+    Tensor& scores,
+    Tensor& probs,
+    Tensor& out,
+    int B,
+    int cache_len,
+    int max_seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim);
+
+/** @brief GQA Decode Attention 4-lane subgroup fused online-softmax。 */
+void gqa_decode_attention_fused_subgroup_cuda_forward_out(
+    const Tensor& q,
+    const Tensor& k_cache,
+    const Tensor& v_cache,
+    Tensor& out,
+    int B,
+    int cache_len,
+    int max_seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim);
+
+/** @brief GQA Decode Attention 默认 dispatch，输出 [B, QH, D]。 */
+Tensor gqa_decode_attention_cuda_forward(
+    const Tensor& q,
+    const Tensor& k_cache,
+    const Tensor& v_cache,
+    Tensor& scores_workspace,
+    Tensor& probs_workspace,
+    int B,
+    int cache_len,
+    int max_seq_len,
     int num_q_heads,
     int num_kv_heads,
     int head_dim);

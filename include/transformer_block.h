@@ -1,6 +1,7 @@
 #pragma once
 
 #include "layer.h"
+#include "kv_cache.h"
 #include "ops.h"
 
 #include <vector>
@@ -282,6 +283,22 @@ struct TransformerBlockOutput {
     Tensor mlp;
 };
 
+
+/**
+ * @brief 单 token Decode 的 checkpoint 输出。
+ */
+struct TransformerDecodeOutput {
+    Tensor y;
+    Tensor qkv;
+    Tensor q;
+    Tensor k;
+    Tensor v;
+    Tensor attn;
+
+    int position = 0;
+    int cache_length = 0;
+};
+
 /**
  * @brief LLaMA-style 单层 Transformer Block。
  *
@@ -348,6 +365,20 @@ public:
      * @return 包含中间结果和最终输出的结构体。
      */
     TransformerBlockOutput forward_with_checkpoints(Tensor input);
+
+    /**
+     * @brief Prefill forward，可选将 RoPE 后的 K/V 写入空 KVCache。
+     */
+    TransformerBlockOutput forward_prefill(
+        Tensor input,
+        KVCache* cache = nullptr);
+
+    /**
+     * @brief 单 token Decode forward，输入 shape 为 [B, H]。
+     */
+    TransformerDecodeOutput forward_decode(
+        Tensor input,
+        KVCache& cache);
 
 private:
     /**
@@ -424,6 +455,20 @@ private:
      * shape: [max_seq_len_, rotary_dim_ / 2]
      */
     Tensor rope_sin_cache_;
+
+    /**
+     * @brief Decode 三段式 attention 复用的 scores workspace。
+     *
+     * shape: [B, QH, max_seq_len]
+     */
+    Tensor decode_scores_workspace_;
+
+    /**
+     * @brief Decode 三段式 attention 复用的 probs workspace。
+     *
+     * shape: [B, QH, max_seq_len]
+     */
+    Tensor decode_probs_workspace_;
 
     /**
      * @brief RoPE cache 覆盖的最大 position 数。

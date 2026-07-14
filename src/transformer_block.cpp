@@ -205,6 +205,13 @@ TransformerBlockLayer::TransformerBlockLayer(
       rope_theta_,
       false,
       cfg_.device);
+
+  decode_scores_workspace_ = Tensor(
+      {cfg_.batch, cfg_.num_q_heads, max_seq_len_},
+      cfg_.device);
+  decode_probs_workspace_ = Tensor(
+      {cfg_.batch, cfg_.num_q_heads, max_seq_len_},
+      cfg_.device);
 }
 
 /**
@@ -213,107 +220,72 @@ TransformerBlockLayer::TransformerBlockLayer(
  * 外部只需要最终输出时调用该函数。
  */
 Tensor TransformerBlockLayer::forward(Tensor input) {
-  return forward_with_checkpoints(std::move(input)).y;
+  return forward_prefill(std::move(input), nullptr).y;
 }
+
+TransformerBlockOutput
+TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
+  return forward_prefill(std::move(input), nullptr);
+}
+
+namespace {
+
+void validate_cache_matches_block(
+    const KVCache& cache,
+    const TransformerBlockConfig& cfg,
+    int head_dim) {
+  if (cache.batch() != cfg.batch) {
+    throw std::runtime_error("KVCache batch does not match block config");
+  }
+  if (cache.num_kv_heads() != cfg.num_kv_heads) {
+    throw std::runtime_error("KVCache num_kv_heads does not match block config");
+  }
+  if (cache.head_dim() != head_dim) {
+    throw std::runtime_error("KVCache head_dim does not match block config");
+  }
+  if (cache.max_seq_len() < cfg.max_seq_len) {
+    throw std::runtime_error("KVCache capacity must cover block max_seq_len");
+  }
+}
+
+void validate_2d_input(const Tensor& input, int rows, int hidden, const char* name) {
+  if (input.shape().size() != 2 || input.shape()[0] != rows || input.shape()[1] != hidden) {
+    throw std::runtime_error(std::string(name) + " input shape mismatch");
+  }
+}
+
+}  // namespace
 
 /**
  * @brief Transformer Block 的完整 Prefill forward。
  *
- * 输入：
- *
- * input:
- *   [B*T, H]
- *
- * 语义上等价于：
- *
- * [B, T, H]
- *
- * 计算图：
- *
- * input
- *   -> RMSNorm
- *   -> QKV GEMM
- *   -> QKV layout transform
- *   -> RoPE
- *   -> causal attention
- *   -> output projection
- *   -> residual add + RMSNorm
- *   -> gate/up GEMM
- *   -> SwiGLU
- *   -> down GEMM
- *   -> residual add
- *   -> output
+ * input 使用二维 Tensor 表示 [B*T, H]。如果传入 cache，第一版只允许
+ * 写入空 cache，写入范围为 [0, T)，且写入的是 RoPE 后的 K 和原始 V。
  */
 TransformerBlockOutput
-TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
+TransformerBlockLayer::forward_prefill(Tensor input, KVCache* cache) {
   const int B = cfg_.batch;
   const int T = cfg_.seq_len;
   const int H = cfg_.hidden;
   const int q_heads = cfg_.num_q_heads;
   const int kv_heads = cfg_.num_kv_heads;
-
-  /**
-   * 每个 attention head 的维度。
-   *
-   * 要求：
-   *
-   * H % q_heads == 0
-   */
   const int D = H / q_heads;
 
-  /**
-   * ========================================
-   * Attention 子层
-   * ========================================
-   */
+  validate_2d_input(input, B * T, H, "prefill");
+  if (cache != nullptr) {
+    validate_cache_matches_block(*cache, cfg_, D);
+    if (cache->length() != 0) {
+      throw std::runtime_error("forward_prefill currently requires an empty KVCache");
+    }
+    if (T > cache->max_seq_len()) {
+      throw std::runtime_error("forward_prefill length exceeds KVCache capacity");
+    }
+  }
 
-  /**
-   * Pre-Attention RMSNorm。
-   *
-   * x_norm:
-   *   [B*T, H]
-   */
-  Tensor x_norm =
-      rmsnorm_cuda_forward(
-          input,
-          rms1_,
-          cfg_.eps);
+  Tensor x_norm = rmsnorm_cuda_forward(input, rms1_, cfg_.eps);
+  Tensor qkv = gemm_cuda_forward(x_norm, wqkv_);
+  QKV qkv_split = attn_layout_transform_cuda_forward(qkv, B, T, q_heads, kv_heads, D);
 
-  /**
-   * QKV Projection。
-   *
-   * [B*T, H] * [H, 3H]
-   *
-   * ->
-   *
-   * [B*T, 3H]
-   */
-  Tensor qkv =
-      gemm_cuda_forward(
-          x_norm,
-          wqkv_);
-
-  /**
-   * 拆分 Q / K / V 并转成：
-   *
-   * [B, heads, T, D]
-   */
-  QKV qkv_split =
-      attn_layout_transform_cuda_forward(
-          qkv,
-          B,
-          T,
-          q_heads,
-          kv_heads,
-          D);
-
-  /**
-   * 对 Q/K 施加 RoPE。
-   *
-   * 注意：
-   *
-   * V 不做 RoPE。
-   */
   rope_qk_cuda_inplace(
       qkv_split.q,
       qkv_split.k,
@@ -327,137 +299,40 @@ TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
       rotary_dim_,
       0);
 
-  /**
-   * Causal Attention。
-   *
-   * 输入：
-   *
-   * Q/K/V:
-   *   [B, heads, T, D]
-   *
-   * 输出：
-   *
-   * attn:
-   *   [B*T, H]
-   */
-  Tensor attn =
-      causal_attention_naive_cuda_forward(
-          qkv_split.q,
-          qkv_split.k,
-          qkv_split.v,
-          B,
-          T,
-          q_heads,
-          kv_heads,
-          D);
+  if (cache != nullptr) {
+    kv_cache_write_prefill_cuda(
+        qkv_split.k,
+        qkv_split.v,
+        cache->key(),
+        cache->value(),
+        B,
+        T,
+        kv_heads,
+        D,
+        cache->max_seq_len(),
+        0);
+    cache->set_length(T);
+  }
 
-  /**
-   * Attention Output Projection。
-   *
-   * [B*T, H] * [H, H]
-   *
-   * ->
-   *
-   * [B*T, H]
-   */
-  Tensor attn_proj =
-      gemm_cuda_forward(
-          attn,
-          wo_);
+  Tensor attn = causal_attention_naive_cuda_forward(
+      qkv_split.q,
+      qkv_split.k,
+      qkv_split.v,
+      B,
+      T,
+      q_heads,
+      kv_heads,
+      D);
+  Tensor attn_proj = gemm_cuda_forward(attn, wo_);
+  AddRmsNormResult post_attn = add_rmsnorm_fused_cuda_forward(
+      attn_proj, input, rms2_, cfg_.eps);
 
-  /**
-   * Post-Attention:
-   *
-   * residual = input + attn_proj
-   * norm = RMSNorm(residual)
-   *
-   * 这里使用 Add + RMSNorm 融合算子。
-   */
-  AddRmsNormResult post_attn =
-      add_rmsnorm_fused_cuda_forward(
-          attn_proj,
-          input,
-          rms2_,
-          cfg_.eps);
+  Tensor gate = gemm_cuda_forward(post_attn.norm, wgate_);
+  Tensor up = gemm_cuda_forward(post_attn.norm, wup_);
+  Tensor act = swiglu_cuda_forward(gate, up);
+  Tensor mlp = gemm_cuda_forward(act, wdown_);
+  Tensor y = residual_add_cuda_forward(post_attn.residual, mlp);
 
-  /**
-   * ========================================
-   * MLP 子层：SwiGLU
-   * ========================================
-   */
-
-  /**
-   * Gate projection：
-   *
-   * [B*T, H] * [H, I]
-   *
-   * ->
-   *
-   * [B*T, I]
-   */
-  Tensor gate =
-      gemm_cuda_forward(
-          post_attn.norm,
-          wgate_);
-
-  /**
-   * Up projection：
-   *
-   * [B*T, H] * [H, I]
-   *
-   * ->
-   *
-   * [B*T, I]
-   */
-  Tensor up =
-      gemm_cuda_forward(
-          post_attn.norm,
-          wup_);
-
-  /**
-   * SwiGLU：
-   *
-   * act = SiLU(gate) * up
-   *
-   * act:
-   *   [B*T, I]
-   */
-  Tensor act =
-      swiglu_cuda_forward(
-          gate,
-          up);
-
-  /**
-   * Down projection：
-   *
-   * [B*T, I] * [I, H]
-   *
-   * ->
-   *
-   * [B*T, H]
-   */
-  Tensor mlp =
-      gemm_cuda_forward(
-          act,
-          wdown_);
-
-  /**
-   * 最后一处 residual add：
-   *
-   * y = post_attn.residual + mlp
-   *
-   * y:
-   *   [B*T, H]
-   */
-  Tensor y =
-      residual_add_cuda_forward(
-          post_attn.residual,
-          mlp);
-
-  /**
-   * 返回中间 checkpoint，
-   * 方便和 PyTorch reference 做逐层对齐。
-   */
   return TransformerBlockOutput{
       std::move(y),
       std::move(qkv),
@@ -466,4 +341,87 @@ TransformerBlockLayer::forward_with_checkpoints(Tensor input) {
       std::move(qkv_split.v),
       std::move(attn),
       std::move(mlp)};
+}
+
+TransformerDecodeOutput
+TransformerBlockLayer::forward_decode(Tensor input, KVCache& cache) {
+  const int B = cfg_.batch;
+  const int H = cfg_.hidden;
+  const int q_heads = cfg_.num_q_heads;
+  const int kv_heads = cfg_.num_kv_heads;
+  const int D = H / q_heads;
+
+  validate_2d_input(input, B, H, "decode");
+  validate_cache_matches_block(cache, cfg_, D);
+  if (cache.length() <= 0) {
+    throw std::runtime_error("forward_decode requires a non-empty KVCache; run prefill first");
+  }
+  if (cache.length() >= cache.max_seq_len()) {
+    throw std::runtime_error("forward_decode cache is full");
+  }
+
+  const int position = cache.length();
+  Tensor x_norm = rmsnorm_cuda_forward(input, rms1_, cfg_.eps);
+  Tensor qkv = gemm_cuda_forward(x_norm, wqkv_);
+  QKV qkv_split = attn_layout_transform_cuda_forward(qkv, B, 1, q_heads, kv_heads, D);
+
+  rope_qk_cuda_inplace(
+      qkv_split.q,
+      qkv_split.k,
+      rope_cos_cache_,
+      rope_sin_cache_,
+      B,
+      1,
+      q_heads,
+      kv_heads,
+      D,
+      rotary_dim_,
+      position);
+
+  kv_cache_write_prefill_cuda(
+      qkv_split.k,
+      qkv_split.v,
+      cache.key(),
+      cache.value(),
+      B,
+      1,
+      kv_heads,
+      D,
+      cache.max_seq_len(),
+      position);
+
+  const int new_cache_len = position + 1;
+  Tensor attn = gqa_decode_attention_cuda_forward(
+      qkv_split.q,
+      cache.key(),
+      cache.value(),
+      decode_scores_workspace_,
+      decode_probs_workspace_,
+      B,
+      new_cache_len,
+      cache.max_seq_len(),
+      q_heads,
+      kv_heads,
+      D);
+  cache.set_length(new_cache_len);
+
+  Tensor attn_proj = gemm_cuda_forward(attn, wo_);
+  AddRmsNormResult post_attn = add_rmsnorm_fused_cuda_forward(
+      attn_proj, input, rms2_, cfg_.eps);
+
+  Tensor gate = gemm_cuda_forward(post_attn.norm, wgate_);
+  Tensor up = gemm_cuda_forward(post_attn.norm, wup_);
+  Tensor act = swiglu_cuda_forward(gate, up);
+  Tensor mlp = gemm_cuda_forward(act, wdown_);
+  Tensor y = residual_add_cuda_forward(post_attn.residual, mlp);
+
+  return TransformerDecodeOutput{
+      std::move(y),
+      std::move(qkv),
+      std::move(qkv_split.q),
+      std::move(qkv_split.k),
+      std::move(qkv_split.v),
+      std::move(attn),
+      position,
+      new_cache_len};
 }

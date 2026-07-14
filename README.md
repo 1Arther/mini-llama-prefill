@@ -1,19 +1,26 @@
-# Mini LLaMA Prefill Block：CUDA FP32 GQA 原型
+# Mini LLaMA Prefill / Decode CUDA 原型（v7）
 
-这是一个单层 LLaMA-style Transformer Prefill Block CUDA correctness prototype。v6 的重点是把原来的 MHA Prefill 扩展为 MHA/GQA/MQA 通用路径，并保持 Q/K/V 不在 CUDA global memory 中按 Q heads 展开。
+这是一个面向学习和验证的单层 LLaMA-style Transformer CUDA FP32 原型。v7 在 v6 的 GQA Prefill Block 基础上补齐了统一 KV Cache、Prefill 写 cache、单 token Decode，以及 GQA Decode Attention 的三段式与 fused subgroup 两条实现。
 
-当前仍然不是完整 LLM runtime：没有 tokenizer、embedding、多层 decoder、KV Cache、decode、sampling、lm_head、FP16/BF16/Tensor Core 或真实权重加载。
+当前仍然不是完整 LLM runtime：没有 tokenizer、embedding、多层 decoder、sampling、lm_head、FP16/BF16/Tensor Core 和真实权重加载。本仓库重点是把单层 Transformer Block 的 Prefill/Decode 数据流和 CUDA kernel correctness 先跑通。
 
-## 1. Block 链路
+## 1. 当前能力
 
-输入输出：
+Prefill 输入输出：
 
 ```text
-x: [B, T, H]
-y: [B, T, H]
+input : [B*T, H]
+output: [B*T, H]
 ```
 
-计算链路：
+Decode 输入输出：
+
+```text
+input : [B, H]      # 单 token
+output: [B, H]
+```
+
+Block 链路：
 
 ```text
 x
@@ -21,7 +28,7 @@ x
 -> QKV GEMM
 -> attn_layout_transform
 -> RoPE(Q/K)
--> causal attention
+-> Attention
 -> Output GEMM
 -> Residual Add + RMSNorm
 -> Gate/Up GEMM
@@ -31,15 +38,11 @@ x
 -> y
 ```
 
-默认 correctness shape：
+Prefill 阶段 attention 使用当前序列的 Q/K/V；如果传入 `KVCache*`，会把 RoPE 后的 K/V 写入 cache。Decode 阶段只输入一个 token，先投影出 Q/K/V，对 Q/K 做带 position offset 的 RoPE，再把当前 token 的 K/V 写入 cache，最后对完整 cache 做 GQA decode attention。
 
-```text
-B=1, T=16, H=64, q_heads=4, kv_heads=4, D=16, group_size=1, I=128
-```
+## 2. GQA 与 KV Cache 布局
 
-## 2. GQA 数据布局
-
-v6 使用显式 `q_heads` 和 `kv_heads`：
+显式区分 Q heads 和 KV heads：
 
 ```text
 D = H / q_heads
@@ -47,7 +50,7 @@ group_size = q_heads / kv_heads
 kv_head = q_head / group_size
 ```
 
-Q/K/V 使用 BHSD，但 Q 和 K/V 的 head 数不同：
+Prefill 临时 Q/K/V 使用 BHSD：
 
 ```text
 q: [B, q_heads,  T, D]
@@ -55,203 +58,332 @@ k: [B, kv_heads, T, D]
 v: [B, kv_heads, T, D]
 ```
 
-CUDA index：
+统一 KV Cache 固定为：
 
 ```text
-q[((b * q_heads  + qh)  * T + t) * D + d]
-k[((b * kv_heads + kvh) * T + t) * D + d]
-v[((b * kv_heads + kvh) * T + t) * D + d]
+key_cache  : [B, KVH, max_seq_len, D]
+value_cache: [B, KVH, max_seq_len, D]
 ```
 
-Attention 输出保持 Mini LLaMA Block 约定：
+线性地址：
 
 ```text
-out: [B*T, q_heads*D]
-out[(b * T + qpos) * (q_heads * D) + qh * D + d]
+((b * KVH + kvh) * max_seq_len + pos) * D + d
 ```
 
-QKV Projection 的 packed 宽度不再是 `3H`：
+`KVCache::length()` 表示当前已经写入并允许 attention 访问的 token 数。Prefill 写入 `[0, T)` 后 length 变为 `T`；第 `i` 个 decode token 写入 `position = length`，attention 使用 `cache_len = position + 1`，成功后 length 更新为 `position + 1`。
+
+## 3. Prefill 与 Decode 接口
+
+核心接口在 `TransformerBlockLayer`：
+
+```cpp
+TransformerBlockOutput forward_prefill(Tensor input, KVCache* cache = nullptr);
+TransformerDecodeOutput forward_decode(Tensor input, KVCache& cache);
+```
+
+`forward_prefill`：
 
 ```text
-q_width   = q_heads  * D = H
-kv_width  = kv_heads * D
-qkv_width = q_width + 2 * kv_width
+[B*T, H]
+-> RMSNorm
+-> QKV GEMM
+-> layout transform 得到 q/k/v
+-> RoPE(q/k, position_offset=0)
+-> 可选写入 cache 的 k/v
+-> causal prefill attention
+-> 后续 Output GEMM + MLP
 ```
 
-`attn_layout_transform` 从 `[B*T, qkv_width]` 拆成 Q/K/V。PyTorch reference 为了表达 GQA 会使用 `repeat_interleave`，CUDA attention kernel 不会把 K/V 在 global memory 中复制成 QH 份。
+`forward_decode`：
 
-## 3. 构建与验证
+```text
+[B, H]
+-> RMSNorm
+-> QKV GEMM, T=1
+-> layout transform 得到 q/k/v
+-> RoPE(q/k, position_offset=cache.length)
+-> 写入 cache[position]
+-> GQA decode attention over cache[0:position+1]
+-> 后续 Output GEMM + MLP
+```
 
-当前服务器环境：
+错误路径会直接抛异常：空 cache decode、cache 维度不匹配、decode 输入 shape 不是 `[B,H]`、cache 溢出等都在测试中覆盖。
+
+## 4. Decode Attention 实现
+
+Decode attention 输入：
+
+```text
+q      : [B, QH, D]
+k_cache: [B, KVH, max_seq_len, D]
+v_cache: [B, KVH, max_seq_len, D]
+out    : [B, QH*D]
+```
+
+三段式实现：
+
+```text
+1. q @ k -> scores [B, QH, cache_len]
+2. softmax(scores)
+3. probs @ v -> out [B, QH*D]
+```
+
+Fused subgroup 实现：
+
+```text
+blockDim.x = 128
+BLOCK_N = 32
+LANES_PER_TOKEN = 4
+每个 block 负责一个 (B, QH)
+每个 4-lane subgroup 协作计算一个 token 的 QK score
+使用 online softmax：m/l/acc 逐 tile 更新
+不在 shared/global memory 中保存完整 scores/probs
+```
+
+online softmax 更新公式：
+
+```text
+m_new = max(m_old, tile_max)
+alpha = exp(m_old - m_new)
+p = exp(score - m_new)
+l_new = alpha * l_old + sum(p)
+acc = alpha * acc_old + p @ V_tile
+```
+
+当前 fused subgroup 支持 `D=64` 和 `D=128`，cache tail 不要求是 tile size 整数倍。
+
+## 5. Dispatch 策略
+
+Prefill attention 沿用 v6 的 naive / tiled / D128 warp-tiled dispatch。Decode attention 的默认策略基于 A40 实测：
+
+```text
+D in {64, 128} && cache_len <= 128 -> fused_subgroup
+其他已支持 shape                         -> three_stage
+```
+
+可以打开日志观察实际路径：
 
 ```bash
+MINI_LLAMA_LOG_DECODE_ATTENTION_DISPATCH=1 ./build-a40/block_prefill_decode ...
+```
+
+说明：fused subgroup 在短 cache 上收益明显，但 cache_len >= 256 时三段式更快，因此默认不会强行走 fused。
+
+## 6. 构建
+
+推荐环境：
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
 conda activate mini-llm-a40
 cd ~/mini_llama_prefill
+cmake -S . -B build-a40 -G Ninja \
+  -DCMAKE_CUDA_COMPILER="$CONDA_PREFIX/bin/nvcc" \
+  -DCUDAToolkit_ROOT="$CONDA_PREFIX" \
+  -DCMAKE_CXX_COMPILER="$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" \
+  -DCMAKE_CUDA_HOST_COMPILER="$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" \
+  -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build-a40 -j
+```
+
+已有 `build` 目录时也可以直接：
+
+```bash
 cmake --build build -j
 ```
 
-默认 MHA correctness：
+## 7. 正确性验证
+
+Prefill 对齐：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/block_prefill
+CUDA_VISIBLE_DEVICES=0 ./build-a40/block_prefill
 CUDA_VISIBLE_DEVICES=0 python tools/compare_torch.py
 ```
 
-GQA 示例：
+Prefill + Decode 对齐：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/block_prefill \
+CUDA_VISIBLE_DEVICES=0 ./build-a40/block_prefill_decode \
   --batch 1 \
-  --seq-len 128 \
+  --prefill-len 16 \
+  --decode-steps 2 \
   --hidden 512 \
   --q-heads 8 \
   --kv-heads 2 \
   --intermediate 2048 \
   --max-seq-len 128
-CUDA_VISIBLE_DEVICES=0 python tools/compare_torch.py
+CUDA_VISIBLE_DEVICES=0 python tools/compare_decode_torch.py
 ```
 
-完整 correctness：
+完整测试：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python tests/run_block_correctness.py ./build/block_prefill --all
-CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
+CUDA_VISIBLE_DEVICES=0 python tests/run_decode_correctness.py ./build-a40/block_prefill_decode --all
+CUDA_VISIBLE_DEVICES=0 ctest --test-dir build-a40 --output-on-failure
 ```
 
-`block_prefill` 会写出：
+本轮 A40 实测通过：
 
 ```text
-artifacts/qkv_cuda.bin
-artifacts/q_cuda.bin
-artifacts/k_cuda.bin
-artifacts/v_cuda.bin
-artifacts/attn_cuda.bin
-artifacts/mlp_cuda.bin
-artifacts/block_cuda.bin
-artifacts/meta.json
+ctest: 5/5 passed
+block_correctness_smoke      PASS
+block_correctness_all_shapes PASS
+decode_correctness_smoke     PASS
+decode_correctness_all       PASS
+decode_error_cases           PASS
 ```
 
-`meta.json` 字段使用 `q_heads/kv_heads/group_size`，不再使用模糊的 `heads`。
-
-## 4. Attention Dispatch
-
-需要观察 dispatch 时：
-
-```bash
-MINI_LLAMA_LOG_ATTENTION_DISPATCH=1
-```
-
-当前 v6 dispatch：
+代表性 Prefill 误差：
 
 ```text
-D == 128:
-  if T >= 128 or q_heads >= 8 -> warp_tiled_d128
-  else                         -> naive_fallback
-
-D > 64 且 D != 128:
-  naive_fallback
-
-D <= 64:
-  if T < 64                         -> naive_fallback
-  else if q_heads >= 8 && T >= 512  -> tiled_bm16
-  else if T >= 256 or (q_heads >= 8 && T >= 128) -> tiled_bm8
-  else                              -> tiled_bm4
+Packed QKV max_abs=5.960464e-08
+Q          max_abs=5.960464e-08
+K          max_abs=5.960464e-08
+V          max_abs=5.960464e-08
+Attention  max_abs=1.490116e-08
+MLP        max_abs=4.656613e-10
+Block      max_abs=1.490116e-08
 ```
 
-D64 tiled kernel 支持 MHA/GQA/MQA，D128 使用 warp 协作的 online-softmax kernel。所有路径都支持 `T` 不是 tile size 整数倍和 causal mask。
+代表性 Decode 误差：
 
-## 5. Attention Benchmark
+```text
+gqa_decode D=64:
+Prefill K Cache max_abs=2.682209e-07
+Prefill V Cache max_abs=1.788139e-07
+Decode QKV      max_abs=1.490116e-07
+Decode Q        max_abs=2.682209e-07
+Decode K        max_abs=2.384186e-07
+Decode V        max_abs=1.490116e-07
+Attention       max_abs=4.470348e-08
+Block           max_abs=2.980232e-08
+K Cache         max_abs=2.682209e-07
+V Cache         max_abs=1.788139e-07
+
+gqa_d128:
+Prefill K Cache max_abs=5.066395e-07
+Prefill V Cache max_abs=2.384186e-07
+Decode Q        max_abs=4.470348e-07
+Decode K        max_abs=2.980232e-07
+Attention       max_abs=5.960464e-08
+Block           max_abs=7.450581e-08
+```
+
+RoPE 后的 Q/K cache 在长序列上受 C++ cache 生成与 PyTorch reference 浮点路径差异影响，测试阈值单独设为 `5e-5`；Attention、MLP、Block 仍按 `1e-5` 校验。
+
+## 8. Decode Attention Benchmark
 
 单次 benchmark：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ./build/attention_bench \
+CUDA_VISIBLE_DEVICES=0 ./build-a40/decode_attention_bench \
   --batch 1 \
-  --seq-len 128 \
-  --q-heads 8 \
-  --kv-heads 2 \
-  --head-dim 64 \
+  --cache-len 128 \
+  --max-seq-len 8192 \
+  --q-heads 32 \
+  --kv-heads 8 \
+  --head-dim 128 \
   --warmup 20 \
   --iters 200 \
   --repeat 3
 ```
 
-CSV sweep：
+A40 结果：
+
+```text
+B=1, cache_len=128, max_seq_len=8192, QH=32, KVH=8, D=128
+three_stage      32.373760 us, max_abs=0.000000e+00, speedup=1.000x
+fused_subgroup   22.384642 us, max_abs=2.235174e-08, speedup=1.446x
+default_dispatch 22.384642 us, max_abs=2.235174e-08, speedup=1.446x
+```
+
+Sweep：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python tools/run_attention_sweep.py \
-  --binary ./build/attention_bench \
-  --output /tmp/attention_sweep.csv \
-  --q-heads 8 \
-  --kv-heads 2 \
-  --head-dim 64
+CUDA_VISIBLE_DEVICES=0 python tools/run_decode_attention_sweep.py \
+  --binary ./build-a40/decode_attention_bench \
+  --output /tmp/decode_sweep_qh32_kvh8_d128_v7.csv \
+  --q-heads 32 \
+  --kv-heads 8 \
+  --head-dim 128 \
+  --warmup 20 \
+  --iters 200 \
+  --repeat 3
 ```
 
-CSV 字段：
+A40 sweep 关键结果：
 
 ```text
-B,T,q_heads,kv_heads,group_size,D,kernel,avg_ms,max_abs_error,speedup_vs_naive,supported
+cache_len  default_path      default_us  max_abs_error
+1          fused_subgroup      4.874240  0.000000e+00
+16         fused_subgroup      5.928960  2.235174e-08
+32         fused_subgroup      7.091200  2.235174e-08
+64         fused_subgroup     12.175360  1.862645e-08
+128        fused_subgroup     22.251520  2.235174e-08
+256        three_stage        35.256317  0.000000e+00
+512        three_stage        42.373119  0.000000e+00
+1024       three_stage       104.663040  0.000000e+00
+2048       three_stage       202.173431  0.000000e+00
+4096       three_stage       377.625610  0.000000e+00
+8192       three_stage       721.914917  0.000000e+00
 ```
 
-## 6. 本轮实测结果
+## 9. Artifact
 
-环境：A40，`CUDA_VISIBLE_DEVICES=0`，FP32，`warmup=20,iters=200,repeat=3`。
-
-Correctness 全部通过：
+`block_prefill` 写到 `artifacts/`：
 
 ```text
-fallback_t16       B=1,T=16, H=64,   q_heads=4,  kv_heads=4, D=16,  dispatch=naive_fallback
-mha_d64_t128       B=1,T=128,H=256,  q_heads=4,  kv_heads=4, D=64,  dispatch=tiled_bm4
-gqa_2to1_d64       B=1,T=128,H=512,  q_heads=8,  kv_heads=4, D=64,  dispatch=tiled_bm8
-gqa_4to1_tail      B=1,T=129,H=512,  q_heads=8,  kv_heads=2, D=64,  dispatch=tiled_bm8
-mqa_d64            B=1,T=128,H=512,  q_heads=8,  kv_heads=1, D=64,  dispatch=tiled_bm8
-gqa_8to1_long      B=1,T=512,H=2048, q_heads=32, kv_heads=4, D=64,  dispatch=tiled_bm16
-gqa_4to1_d128      B=1,T=128,H=1024, q_heads=8,  kv_heads=2, D=128, dispatch=warp_tiled_d128
-gqa_d128_tail      B=1,T=129,H=1024, q_heads=8,  kv_heads=2, D=128, dispatch=warp_tiled_d128
+qkv_cuda.bin
+q_cuda.bin
+k_cuda.bin
+v_cuda.bin
+attn_cuda.bin
+mlp_cuda.bin
+block_cuda.bin
+meta.json
 ```
 
-代表性误差：
+`block_prefill_decode` 写到 `artifacts_decode/`：
 
 ```text
-gqa_8to1_long: Attention=1.927838e-07, MLP=5.066395e-07, Block=5.066395e-07
-gqa_4to1_d128: Attention=1.192093e-07, MLP=1.341105e-07, Block=1.415610e-07
-gqa_d128_tail: Attention=1.192093e-07, MLP=1.266599e-07, Block=1.341105e-07
+meta.json
+prefill_input.bin
+prefill_k_cuda.bin
+prefill_v_cuda.bin
+cache_k_after_prefill.bin
+cache_v_after_prefill.bin
+decode_input_i.bin
+decode_i_qkv_cuda.bin
+decode_i_q_cuda.bin
+decode_i_k_cuda.bin
+decode_i_v_cuda.bin
+decode_i_attn_cuda.bin
+decode_i_block_cuda.bin
+cache_k_after_decode_i.bin
+cache_v_after_decode_i.bin
 ```
 
-RoPE 后 Q/K checkpoint 在长序列上会受 C++ host cache 与 PyTorch reference 浮点路径影响，测试阈值单独设为 `5e-5`；Attention/MLP/Block 仍按 `1e-5` 校验。
+这些文件用于 PyTorch reference 对齐，不应提交到 git。
 
-Benchmark：
-
-```text
-B=1,T=128,q_heads=8,kv_heads=8,D=64
-naive_fallback   0.055066 ms, max_abs=0,            speedup=1.000x
-default_dispatch 0.029199 ms, max_abs=3.725290e-08, speedup=1.886x
-
-B=1,T=128,q_heads=8,kv_heads=2,D=64
-naive_fallback   0.053432 ms, max_abs=0,            speedup=1.000x
-default_dispatch 0.029220 ms, max_abs=2.980232e-08, speedup=1.829x
-
-B=1,T=128,q_heads=8,kv_heads=1,D=64
-naive_fallback   0.053565 ms, max_abs=0,            speedup=1.000x
-default_dispatch 0.029507 ms, max_abs=2.980232e-08, speedup=1.815x
-
-B=1,T=128,q_heads=8,kv_heads=2,D=128
-naive_fallback   0.095493 ms, max_abs=0,            speedup=1.000x
-default_dispatch 0.075556 ms, max_abs=2.980232e-08, speedup=1.264x
-warp_tiled_d128  0.075561 ms, max_abs=2.980232e-08, speedup=1.264x
-```
-
-## 7. 代码结构
+## 10. 代码结构
 
 ```text
-include/ops.h                         CUDA op 接口
-include/transformer_block.h           Block 配置、权重、checkpoint 输出
-src/attn_layout_transform_cuda.cu      packed QKV -> GQA BHSD Q/K/V
-src/attention_cuda.cu                  naive/tiled/warp attention kernels 与 dispatch
+include/kv_cache.h                     统一 KVCache 类
+include/ops.h                          CUDA op 接口
+include/transformer_block.h            Prefill/Decode Block 接口
+src/kv_cache.cpp                       KVCache host 侧状态管理
+src/kv_cache_cuda.cu                   Prefill/Decode K/V cache 写入
+src/gqa_decode_attention_cuda.cu       三段式与 fused subgroup decode attention
+src/attention_cuda.cu                  Prefill causal attention
+src/attn_layout_transform_cuda.cu      packed QKV -> BHSD Q/K/V
 src/rope_cuda.cu                       Q/K fused RoPE cache kernel
-src/transformer_block.cpp              单层 Prefill Block 编排
-src/main.cpp                           CLI、随机权重、artifact 导出
-tools/compare_torch.py                 PyTorch reference 对齐
-tools/run_attention_sweep.py           attention benchmark CSV sweep
-tests/run_block_correctness.py         MHA/GQA/MQA correctness 和非法 shape 测试
+src/transformer_block.cpp              单层 Block Prefill/Decode 编排
+src/decode_main.cpp                    Prefill + Decode demo 与 artifact 导出
+benchmarks/decode_attention_bench.cu   decode attention benchmark
+tools/compare_decode_torch.py          PyTorch decode reference 对齐
+tools/run_decode_attention_sweep.py    decode attention sweep
+tests/run_decode_correctness.py        多 shape correctness
+tests/decode_error_cases.cpp           直接 API 异常路径测试
 ```
