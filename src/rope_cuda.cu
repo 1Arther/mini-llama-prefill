@@ -174,6 +174,70 @@ __global__ void rope_qk_fused_scalar_kernel(
   tensor[base + 1] = x0 * s + x1 * c;
 }
 
+
+/**
+ * @brief Hugging Face LLaMA half-split RoPE。
+ *
+ * LLaMA 的 rotate_half 不是相邻维度配对，而是：
+ *
+ *   first  = x[..., 0 : rotary_dim / 2]
+ *   second = x[..., rotary_dim / 2 : rotary_dim]
+ *   out_first  = first  * cos - second * sin
+ *   out_second = second * cos + first  * sin
+ *
+ * 因此这里不能复用 adjacent-pair 的 float2 地址假设。
+ * 每个线程处理一个 half-split pair，并且同一个 kernel fused 处理 Q/K。
+ */
+__global__ void rope_qk_llama_half_split_kernel(
+    float* q,
+    float* k,
+    const float* cos_cache,
+    const float* sin_cache,
+    int B,
+    int T,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rotary_pairs,
+    int position_offset,
+    long long total_q,
+    long long total_work) {
+
+  const long long work_id =
+      static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+  if (work_id >= total_work) {
+    return;
+  }
+
+  const bool is_q = work_id < total_q;
+  const long long local = is_q ? work_id : work_id - total_q;
+  const int heads = is_q ? num_q_heads : num_kv_heads;
+
+  const int pair = static_cast<int>(local % rotary_pairs);
+  const int t = static_cast<int>((local / rotary_pairs) % T);
+  const int h = static_cast<int>((local / (rotary_pairs * T)) % heads);
+  const int b = static_cast<int>(local / (static_cast<long long>(rotary_pairs) *
+                                          T * heads));
+
+  const int cache_idx =
+      (position_offset + t) * rotary_pairs + pair;
+  const float c = cos_cache[cache_idx];
+  const float s = sin_cache[cache_idx];
+
+  float* tensor = is_q ? q : k;
+  const int base = ((b * heads + h) * T + t) * head_dim;
+
+  const int first_idx = base + pair;
+  const int second_idx = base + pair + rotary_pairs;
+
+  const float first = tensor[first_idx];
+  const float second = tensor[second_idx];
+
+  tensor[first_idx] = first * c - second * s;
+  tensor[second_idx] = second * c + first * s;
+}
+
 bool is_aligned_for_float2(const float* ptr) {
   return reinterpret_cast<std::uintptr_t>(ptr) % alignof(float2) == 0;
 }
@@ -203,7 +267,8 @@ void rope_qk_cuda_inplace(
     int num_kv_heads,
     int head_dim,
     int rotary_dim,
-    int position_offset) {
+    int position_offset,
+    RopeStyle rope_style) {
 
   assert_cuda_tensor(q);
   assert_cuda_tensor(k);
@@ -267,6 +332,25 @@ void rope_qk_cuda_inplace(
    * 这里仍然显式检查，保证未来如果 Tensor 引入 view/slice，
    * 不满足 8 字节对齐时可以自动切到 scalar fallback。
    */
+  if (rope_style == RopeStyle::LlamaHalfSplit) {
+    rope_qk_llama_half_split_kernel<<<blocks, threads>>>(
+        q.data(),
+        k.data(),
+        cos_cache.data(),
+        sin_cache.data(),
+        B,
+        T,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        rotary_pairs,
+        position_offset,
+        total_q,
+        total_work);
+    CHECK_CUDA(cudaGetLastError());
+    return;
+  }
+
   const bool use_float2 =
       is_aligned_for_float2(q.data()) &&
       is_aligned_for_float2(k.data());

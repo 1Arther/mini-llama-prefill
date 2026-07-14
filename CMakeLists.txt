@@ -18,6 +18,7 @@ add_library(mini_llama_core
   src/transformer_block.cpp
   src/kv_cache.cpp
   src/decode_attention_workspace.cpp
+  src/model_bundle.cpp
   src/gemm_cuda.cu
   src/residual_add_cuda.cu
   src/rmsnorm_cuda.cu
@@ -46,6 +47,12 @@ target_link_libraries(decode_attention_bench PRIVATE mini_llama_core)
 
 add_executable(decode_error_cases tests/decode_error_cases.cpp)
 target_link_libraries(decode_error_cases PRIVATE mini_llama_core)
+
+add_executable(rope_style_dump tests/rope_style_dump.cpp)
+target_link_libraries(rope_style_dump PRIVATE mini_llama_core)
+
+add_executable(real_llama_layer src/real_llama_main.cpp)
+target_link_libraries(real_llama_layer PRIVATE mini_llama_core)
 
 add_test(
   NAME block_correctness_smoke
@@ -82,6 +89,13 @@ add_test(
 add_test(
   NAME decode_error_cases
   COMMAND $<TARGET_FILE:decode_error_cases>
+)
+
+add_test(
+  NAME rope_style_correctness
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/tests/run_rope_style_correctness.py
+          $<TARGET_FILE:rope_style_dump>
 )
 
 

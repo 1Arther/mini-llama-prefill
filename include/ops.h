@@ -18,6 +18,21 @@
  * num_heads : attention head 数量
  * head_dim  : 每个 head 的维度
  */
+
+/**
+ * @brief RoPE 维度配对方式。
+ *
+ * AdjacentPairs 对应当前合成测试使用的相邻二维 pair：
+ * (0,1), (2,3), ...
+ *
+ * LlamaHalfSplit 对应 Hugging Face LLaMA 的 rotate_half 约定：
+ * 前半维和后半维配对，即 (d, d + rotary_dim / 2)。
+ */
+enum class RopeStyle {
+    AdjacentPairs,
+    LlamaHalfSplit
+};
+
 struct QKV {
     Tensor q;
     Tensor k;
@@ -178,7 +193,8 @@ void rope_qk_cuda_inplace(
     int num_kv_heads,
     int head_dim,
     int rotary_dim,
-    int position_offset = 0);
+    int position_offset = 0,
+    RopeStyle rope_style = RopeStyle::AdjacentPairs);
 
 
 /**

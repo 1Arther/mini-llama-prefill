@@ -7,3 +7,5 @@ __pycache__/
 build-a40/
 *.log
 *.txt
+model_artifacts/
+artifacts_real/

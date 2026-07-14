@@ -298,7 +298,8 @@ TransformerBlockLayer::forward_prefill(Tensor input, KVCache* cache) {
       kv_heads,
       D,
       rotary_dim_,
-      0);
+      0,
+      cfg_.rope_style);
 
   if (cache != nullptr) {
     kv_cache_write_prefill_cuda(
@@ -377,7 +378,8 @@ TransformerBlockLayer::forward_decode(Tensor input, KVCache& cache) {
       kv_heads,
       D,
       rotary_dim_,
-      position);
+      position,
+      cfg_.rope_style);
 
   kv_cache_write_prefill_cuda(
       qkv_split.k,

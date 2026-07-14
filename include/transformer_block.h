@@ -120,6 +120,14 @@ struct TransformerBlockConfig {
     float rope_theta = 10000.0f;
 
     /**
+     * @brief RoPE 维度配对风格。
+     *
+     * 合成 v8 测试继续使用 AdjacentPairs；真实 HF LLaMA 权重必须使用
+     * LlamaHalfSplit，才能和 transformers 的 rotate_half 行为一致。
+     */
+    RopeStyle rope_style = RopeStyle::AdjacentPairs;
+
+    /**
      * @brief Tensor 和权重放置的设备。
      *
      * 当前默认 CUDA。
