@@ -1,6 +1,7 @@
 #include "transformer_block.h"
 
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -31,54 +32,19 @@ Tensor make_weight(
   return t;
 }
 
-/**
- * @brief 构造 RoPE cache 并上传到目标设备。
- *
- * cache shape:
- *
- * [max_seq_len, rotary_dim / 2]
- *
- * 其中 pair 表示 RoPE 的二维旋转组：
- *
- * dim = 2 * pair
- * dim + 1
- *
- * cache[position, pair] 对应：
- *
- * angle = position * rope_theta^(-2 * pair / rotary_dim)
- *
- * CUDA kernel 只读这个表，kernel 内不再调用 powf/cosf/sinf。
- */
-Tensor make_rope_cache(
-    int max_seq_len,
-    int rotary_dim,
-    float rope_theta,
-    bool build_cos,
-    DeviceType device) {
-
-  const int rotary_pairs = rotary_dim / 2;
-
-  std::vector<float> host(
-      static_cast<size_t>(max_seq_len) * rotary_pairs);
-
-  for (int pos = 0; pos < max_seq_len; ++pos) {
-    for (int pair = 0; pair < rotary_pairs; ++pair) {
-      const float inv_freq = std::pow(
-          rope_theta,
-          -2.0f * static_cast<float>(pair) /
-              static_cast<float>(rotary_dim));
-
-      const float angle = static_cast<float>(pos) * inv_freq;
-
-      host[static_cast<size_t>(pos) * rotary_pairs + pair] =
-          build_cos ? std::cos(angle) : std::sin(angle);
-    }
+int resolved_head_dim(const TransformerBlockConfig& cfg) {
+  if (cfg.num_q_heads <= 0 || cfg.hidden % cfg.num_q_heads != 0) {
+    throw std::runtime_error("hidden must be divisible by positive num_q_heads");
   }
+  return cfg.hidden / cfg.num_q_heads;
+}
 
-  Tensor cache({max_seq_len, rotary_pairs}, device);
-  cache.from_host(host);
+int resolved_rotary_dim(const TransformerBlockConfig& cfg) {
+  return cfg.rotary_dim > 0 ? cfg.rotary_dim : resolved_head_dim(cfg);
+}
 
-  return cache;
+int resolved_max_seq_len(const TransformerBlockConfig& cfg) {
+  return cfg.max_seq_len > 0 ? cfg.max_seq_len : cfg.seq_len;
 }
 
 }  // namespace
@@ -111,6 +77,20 @@ Tensor make_rope_cache(
 TransformerBlockLayer::TransformerBlockLayer(
     const TransformerBlockConfig& config,
     const TransformerBlockWeights& weights)
+    : TransformerBlockLayer(
+          config,
+          weights,
+          std::make_shared<RopeCache>(
+              resolved_max_seq_len(config),
+              resolved_rotary_dim(config),
+              config.rope_theta,
+              config.rope_style,
+              config.device)) {}
+
+TransformerBlockLayer::TransformerBlockLayer(
+    const TransformerBlockConfig& config,
+    const TransformerBlockWeights& weights,
+    std::shared_ptr<RopeCache> rope_cache)
     : cfg_(config),
 
       rms1_(make_weight(
@@ -147,7 +127,8 @@ TransformerBlockLayer::TransformerBlockLayer(
       wdown_(make_weight(
           {config.intermediate, config.hidden},
           config.device,
-          weights.wdown)) {
+          weights.wdown)),
+      rope_cache_(std::move(rope_cache)) {
 
   if (cfg_.hidden % cfg_.num_q_heads != 0) {
     throw std::runtime_error(
@@ -186,25 +167,15 @@ TransformerBlockLayer::TransformerBlockLayer(
         "rotary_dim must be in (0, head_dim]");
   }
 
-  /**
-   * RoPE cache 在构造函数里一次性生成。
-   *
-   * forward 时只把 cache 指针传给 CUDA kernel，
-   * 不做 cudaMalloc / cudaMemcpy / 三角函数重算。
-   */
-  rope_cos_cache_ = make_rope_cache(
-      max_seq_len_,
-      rotary_dim_,
-      rope_theta_,
-      true,
-      cfg_.device);
-
-  rope_sin_cache_ = make_rope_cache(
-      max_seq_len_,
-      rotary_dim_,
-      rope_theta_,
-      false,
-      cfg_.device);
+  if (!rope_cache_) {
+    throw std::runtime_error("TransformerBlockLayer requires a RoPE cache");
+  }
+  if (rope_cache_->max_seq_len() < max_seq_len_ ||
+      rope_cache_->rotary_dim() != rotary_dim_ ||
+      rope_cache_->style() != cfg_.rope_style ||
+      std::abs(rope_cache_->rope_theta() - rope_theta_) > 1e-6f) {
+    throw std::runtime_error("shared RoPE cache does not match block config");
+  }
 
   decode_attention_workspace_ = DecodeAttentionWorkspace(
       cfg_.batch,
@@ -265,18 +236,33 @@ void validate_2d_input(const Tensor& input, int rows, int hidden, const char* na
  */
 TransformerBlockOutput
 TransformerBlockLayer::forward_prefill(Tensor input, KVCache* cache) {
+  return forward_prefill_at_position(std::move(input), cache, 0, true);
+}
+
+TransformerBlockOutput
+TransformerBlockLayer::forward_prefill_at_position(
+    Tensor input,
+    KVCache* cache,
+    int position,
+    bool commit_length) {
   const int B = cfg_.batch;
-  const int T = cfg_.seq_len;
   const int H = cfg_.hidden;
   const int q_heads = cfg_.num_q_heads;
   const int kv_heads = cfg_.num_kv_heads;
   const int D = H / q_heads;
 
-  validate_2d_input(input, B * T, H, "prefill");
+  if (input.shape().size() != 2 || input.shape()[1] != H ||
+      input.shape()[0] <= 0 || input.shape()[0] % B != 0) {
+    throw std::runtime_error("prefill input shape must be [B*T, H]");
+  }
+  const int T = input.shape()[0] / B;
+  if (position < 0 || position + T > max_seq_len_) {
+    throw std::runtime_error("prefill positions exceed RoPE cache capacity");
+  }
   if (cache != nullptr) {
     validate_cache_matches_block(*cache, cfg_, D);
-    if (cache->length() != 0) {
-      throw std::runtime_error("forward_prefill currently requires an empty KVCache");
+    if (cache->length() != position) {
+      throw std::runtime_error("prefill cache length must equal explicit position");
     }
     if (T > cache->max_seq_len()) {
       throw std::runtime_error("forward_prefill length exceeds KVCache capacity");
@@ -290,15 +276,15 @@ TransformerBlockLayer::forward_prefill(Tensor input, KVCache* cache) {
   rope_qk_cuda_inplace(
       qkv_split.q,
       qkv_split.k,
-      rope_cos_cache_,
-      rope_sin_cache_,
+      rope_cache_->cos(),
+      rope_cache_->sin(),
       B,
       T,
       q_heads,
       kv_heads,
       D,
       rotary_dim_,
-      0,
+      position,
       cfg_.rope_style);
 
   if (cache != nullptr) {
@@ -312,8 +298,10 @@ TransformerBlockLayer::forward_prefill(Tensor input, KVCache* cache) {
         kv_heads,
         D,
         cache->max_seq_len(),
-        0);
-    cache->set_length(T);
+        position);
+    if (commit_length) {
+      cache->set_length(position + T);
+    }
   }
 
   Tensor attn = causal_attention_naive_cuda_forward(
@@ -347,6 +335,16 @@ TransformerBlockLayer::forward_prefill(Tensor input, KVCache* cache) {
 
 TransformerDecodeOutput
 TransformerBlockLayer::forward_decode(Tensor input, KVCache& cache) {
+  return forward_decode_at_position(
+      std::move(input), cache, cache.length(), true);
+}
+
+TransformerDecodeOutput
+TransformerBlockLayer::forward_decode_at_position(
+    Tensor input,
+    KVCache& cache,
+    int position,
+    bool commit_length) {
   const int B = cfg_.batch;
   const int H = cfg_.hidden;
   const int q_heads = cfg_.num_q_heads;
@@ -355,14 +353,16 @@ TransformerBlockLayer::forward_decode(Tensor input, KVCache& cache) {
 
   validate_2d_input(input, B, H, "decode");
   validate_cache_matches_block(cache, cfg_, D);
-  if (cache.length() <= 0) {
+  if (position <= 0) {
     throw std::runtime_error("forward_decode requires a non-empty KVCache; run prefill first");
   }
-  if (cache.length() >= cache.max_seq_len()) {
+  if (position != cache.length()) {
+    throw std::runtime_error("decode position must equal current visible cache length");
+  }
+  if (position >= cache.max_seq_len()) {
     throw std::runtime_error("forward_decode cache is full");
   }
 
-  const int position = cache.length();
   Tensor x_norm = rmsnorm_cuda_forward(input, rms1_, cfg_.eps);
   Tensor qkv = gemm_cuda_forward(x_norm, wqkv_);
   QKV qkv_split = attn_layout_transform_cuda_forward(qkv, B, 1, q_heads, kv_heads, D);
@@ -370,8 +370,8 @@ TransformerBlockLayer::forward_decode(Tensor input, KVCache& cache) {
   rope_qk_cuda_inplace(
       qkv_split.q,
       qkv_split.k,
-      rope_cos_cache_,
-      rope_sin_cache_,
+      rope_cache_->cos(),
+      rope_cache_->sin(),
       B,
       1,
       q_heads,
@@ -410,7 +410,9 @@ TransformerBlockLayer::forward_decode(Tensor input, KVCache& cache) {
       q_heads,
       kv_heads,
       D);
-  cache.set_length(new_cache_len);
+  if (commit_length) {
+    cache.set_length(new_cache_len);
+  }
 
   Tensor attn_proj = gemm_cuda_forward(attn, wo_);
   AddRmsNormResult post_attn = add_rmsnorm_fused_cuda_forward(

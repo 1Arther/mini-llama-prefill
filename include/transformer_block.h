@@ -4,7 +4,9 @@
 #include "decode_attention_workspace.h"
 #include "kv_cache.h"
 #include "ops.h"
+#include "rope_cache.h"
 
+#include <memory>
 #include <vector>
 
 /**
@@ -343,6 +345,17 @@ public:
         const TransformerBlockWeights& weights);
 
     /**
+     * @brief 使用外部共享 RoPE cache 构造 Block。
+     *
+     * 完整模型的全部层传入同一个 shared_ptr；旧的两参数构造函数仍会为单层
+     * 自己创建 cache，保持 v9 测试与 real_llama_layer 的行为不变。
+     */
+    TransformerBlockLayer(
+        const TransformerBlockConfig& config,
+        const TransformerBlockWeights& weights,
+        std::shared_ptr<RopeCache> rope_cache);
+
+    /**
      * @brief Transformer Block 标准前向接口。
      *
      * 只返回最终输出。
@@ -383,11 +396,32 @@ public:
         KVCache* cache = nullptr);
 
     /**
+     * @brief 在显式位置写 Prefill cache，并由调用方决定是否提交 length。
+     */
+    TransformerBlockOutput forward_prefill_at_position(
+        Tensor input,
+        KVCache* cache,
+        int position,
+        bool commit_length);
+
+    /**
      * @brief 单 token Decode forward，输入 shape 为 [B, H]。
      */
     TransformerDecodeOutput forward_decode(
         Tensor input,
         KVCache& cache);
+
+    /**
+     * @brief 在指定 position 执行单 token Decode。
+     *
+     * commit_length=false 时只写 cache[position]，不改变可见长度。完整模型在
+     * 所有层成功后统一提交，提供跨层事务语义。
+     */
+    TransformerDecodeOutput forward_decode_at_position(
+        Tensor input,
+        KVCache& cache,
+        int position,
+        bool commit_length);
 
 private:
     /**
@@ -456,14 +490,7 @@ private:
      *
      * 读取即可。
      */
-    Tensor rope_cos_cache_;
-
-    /**
-     * @brief RoPE sin cache。
-     *
-     * shape: [max_seq_len_, rotary_dim_ / 2]
-     */
-    Tensor rope_sin_cache_;
+    std::shared_ptr<RopeCache> rope_cache_;
 
     /**
      * @brief Decode Attention 持久化 workspace。

@@ -272,3 +272,11 @@ private:
      */
     DeviceType device_;
 };
+
+/**
+ * @brief 进程启动以来 Tensor 缓存分配器实际调用 cudaMalloc 的次数。
+ *
+ * 生成器在预热后读取前后差值，用来确认正式 Prefill/Decode 循环没有触发
+ * 新的系统级显存分配。缓存命中不会增加该计数。
+ */
+size_t cuda_tensor_system_allocation_count();

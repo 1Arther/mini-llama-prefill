@@ -3,6 +3,8 @@
 #include "decode_attention_workspace.h"
 #include "tensor.h"
 
+#include <cstdint>
+
 /**
  * @brief Attention 中拆分后的 Q、K、V。
  *
@@ -123,6 +125,33 @@ AddRmsNormResult add_rmsnorm_fused_cuda_forward(
  * @return 输出矩阵，shape 为 [M, N]。
  */
 Tensor gemm_cuda_forward(const Tensor& a, const Tensor& b);
+
+/**
+ * @brief 计算 A[M,K] * B[N,K]^T，用于 tied embedding 的 LM Head。
+ */
+Tensor gemm_cuda_forward_transpose_b(const Tensor& a, const Tensor& b);
+
+/**
+ * @brief 从常驻 GPU embedding table 中查找 token 行。
+ *
+ * token_ids 指向 CUDA int32 buffer，输出布局为 [num_tokens, hidden]。
+ */
+Tensor embedding_lookup_cuda_forward(
+    const Tensor& embedding_weight,
+    const int32_t* token_ids,
+    int num_tokens,
+    int vocab_size,
+    int hidden);
+
+/** @brief 复制二维 Tensor 的最后一行，供 Prefill LM Head 使用。 */
+Tensor last_row_cuda_forward(const Tensor& input);
+
+/**
+ * @brief 在 GPU 上对 [1, vocab_size] logits 做确定性 argmax。
+ *
+ * 相同值选择较小 token ID；发现 NaN/Inf 时抛出异常，只回传最终两个 int。
+ */
+int32_t argmax_cuda(const Tensor& logits);
 
 /**
  * @brief 将 packed QKV 拆分并转换为 attention 所需布局。

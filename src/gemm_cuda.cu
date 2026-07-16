@@ -119,3 +119,42 @@ Tensor gemm_cuda_forward(const Tensor& a, const Tensor& b) {
 
     return c;
 }
+
+Tensor gemm_cuda_forward_transpose_b(const Tensor& a, const Tensor& b) {
+    assert_cuda_tensor(a);
+    assert_cuda_tensor(b);
+    if (a.shape().size() != 2 || b.shape().size() != 2) {
+        throw std::runtime_error("transpose-B GEMM expects 2D tensors");
+    }
+
+    const int M = a.shape()[0];
+    const int K = a.shape()[1];
+    const int N = b.shape()[0];
+    if (b.shape()[1] != K) {
+        throw std::runtime_error("transpose-B GEMM shape mismatch");
+    }
+
+    Tensor c({M, N}, DeviceType::CUDA);
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cublasHandle_t handle = CudaContext::instance().cublas_handle();
+
+    // Row-major 目标 C=A*B^T 等价为 column-major C^T=B*A^T。
+    // b 的 row-major [N,K] 内存在 cuBLAS 中被看作 [K,N]，因此 op=T。
+    CUBLAS_CHECK(cublasSgemm(
+        handle,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        N,
+        M,
+        K,
+        &alpha,
+        b.data(),
+        K,
+        a.data(),
+        K,
+        &beta,
+        c.data(),
+        N));
+    return c;
+}

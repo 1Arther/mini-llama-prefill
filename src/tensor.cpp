@@ -3,7 +3,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 /**
@@ -27,6 +30,60 @@
       throw std::runtime_error(cudaGetErrorString(e));                       \
     }                                                                        \
   } while (0)
+
+namespace {
+
+/**
+ * @brief 按精确字节数复用 CUDA allocation 的进程级缓存。
+ *
+ * Transformer 每层会产生许多短生命周期 Tensor。直接 cudaFree 会隐式同步，
+ * 下一 token 又重新 cudaMalloc。缓存分配器把已释放 block 留在 free list；用
+ * prompt 同长度预热后，正式生成只发生 O(1) map 操作，不再调用系统分配器。
+ */
+class CudaTensorAllocator {
+public:
+  static CudaTensorAllocator& instance() {
+    static CudaTensorAllocator allocator;
+    return allocator;
+  }
+
+  float* allocate(size_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto range = free_blocks_.equal_range(bytes);
+    if (range.first != range.second) {
+      float* pointer = static_cast<float*>(range.first->second);
+      free_blocks_.erase(range.first);
+      return pointer;
+    }
+    float* pointer = nullptr;
+    CHECK_CUDA(cudaMalloc(&pointer, bytes));
+    ++system_allocations_;
+    return pointer;
+  }
+
+  void release(float* pointer, size_t bytes) noexcept {
+    if (!pointer) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    free_blocks_.emplace(bytes, pointer);
+  }
+
+  size_t system_allocations() const noexcept {
+    return system_allocations_.load();
+  }
+
+  ~CudaTensorAllocator() {
+    for (const auto& block : free_blocks_) {
+      cudaFree(block.second);
+    }
+  }
+
+private:
+  std::multimap<size_t, void*> free_blocks_;
+  mutable std::mutex mutex_;
+  std::atomic<size_t> system_allocations_{0};
+};
+
+}  // namespace
 
 /**
  * @brief 默认构造空 Tensor。
@@ -238,9 +295,7 @@ void Tensor::allocate() {
   if (device_ == DeviceType::CPU) {
     data_ = new float[numel_];
   } else {
-    CHECK_CUDA(cudaMalloc(
-        &data_,
-        numel_ * sizeof(float)));
+    data_ = CudaTensorAllocator::instance().allocate(numel_ * sizeof(float));
   }
 }
 
@@ -255,10 +310,14 @@ void Tensor::release() {
   if (device_ == DeviceType::CPU) {
     delete[] data_;
   } else {
-    cudaFree(data_);
+    CudaTensorAllocator::instance().release(data_, numel_ * sizeof(float));
   }
 
   data_ = nullptr;
+}
+
+size_t cuda_tensor_system_allocation_count() {
+  return CudaTensorAllocator::instance().system_allocations();
 }
 
 /**

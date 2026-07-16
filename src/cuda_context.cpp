@@ -26,6 +26,10 @@ CudaContext& CudaContext::instance() {
  */
 CudaContext::CudaContext() {
     CUBLAS_CHECK(cublasCreate(&handle_));
+
+    // A40 默认允许的 TF32 会在 22 层后放大误差。v10 的目标是严格 FP32
+    // correctness，因此显式使用 pedantic math，所有 SGEMM 都保留 FP32 乘法。
+    CUBLAS_CHECK(cublasSetMathMode(handle_, CUBLAS_PEDANTIC_MATH));
 }
 
 /**
