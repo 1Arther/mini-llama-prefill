@@ -6,6 +6,7 @@ __pycache__/
 *.ncu-rep
 build-a40/
 *.log
-*.txt
 model_artifacts/
 artifacts_real/
+artifacts_full_model/
+generation_outputs/
