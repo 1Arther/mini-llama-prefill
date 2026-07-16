@@ -19,7 +19,14 @@ add_library(mini_llama_core
   src/kv_cache.cpp
   src/decode_attention_workspace.cpp
   src/model_bundle.cpp
+  src/llama_model_bundle.cpp
+  src/rope_cache.cpp
+  src/llama_kv_cache.cpp
+  src/llama_model.cpp
+  src/llama_causal_lm.cpp
   src/gemm_cuda.cu
+  src/embedding_cuda.cu
+  src/argmax_cuda.cu
   src/residual_add_cuda.cu
   src/rmsnorm_cuda.cu
   src/attn_layout_transform_cuda.cu
@@ -53,6 +60,9 @@ target_link_libraries(rope_style_dump PRIVATE mini_llama_core)
 
 add_executable(real_llama_layer src/real_llama_main.cpp)
 target_link_libraries(real_llama_layer PRIVATE mini_llama_core)
+
+add_executable(llama_generate src/llama_generate_main.cpp)
+target_link_libraries(llama_generate PRIVATE mini_llama_core)
 
 add_test(
   NAME block_correctness_smoke
@@ -117,3 +127,20 @@ add_test(
           --iters 3
 )
 set_tests_properties(split_kv_correctness_all PROPERTIES TIMEOUT 600)
+
+# 真实模型不属于普通构建依赖。只有调用者显式提供模型与 bundle 时才注册。
+set(REAL_LLAMA_MODEL_DIR "" CACHE STRING "Hugging Face model id/path for full correctness")
+set(REAL_LLAMA_BUNDLE_DIR "" CACHE PATH "Exported full LLaMA bundle directory")
+if(REAL_LLAMA_MODEL_DIR AND REAL_LLAMA_BUNDLE_DIR)
+  add_test(
+    NAME full_llama_correctness
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/run_full_model_correctness.py
+            --model ${REAL_LLAMA_MODEL_DIR}
+            --bundle ${REAL_LLAMA_BUNDLE_DIR}
+            --binary $<TARGET_FILE:llama_generate>
+            --max-new-tokens 2
+            --output ${CMAKE_BINARY_DIR}/full_llama_correctness_artifacts
+  )
+  set_tests_properties(full_llama_correctness PROPERTIES TIMEOUT 1800)
+endif()
