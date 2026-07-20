@@ -26,4 +26,3 @@ __device__ __forceinline__ void store_from_float<__nv_bfloat16>(
     float value) {
   pointer[index] = __float2bfloat16_rn(value);
 }
-
