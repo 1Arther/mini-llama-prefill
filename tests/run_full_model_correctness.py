@@ -30,6 +30,7 @@ def main():
     parser.add_argument("--max-seq-len", type=int, default=256)
     parser.add_argument("--output", required=True, type=pathlib.Path)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32")
     args = parser.parse_args()
     if args.max_new_tokens < 2:
         raise RuntimeError("full correctness needs at least two tokens to verify Decode")
@@ -38,7 +39,7 @@ def main():
         shutil.rmtree(args.output)
     args.output.mkdir(parents=True)
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
-    model = load_model(args.model, args.device)
+    model = load_model(args.model, args.device, args.dtype)
     all_passed = True
 
     for name, prompt in PROMPTS.items():
@@ -52,6 +53,7 @@ def main():
             "--input-ids", str(input_file), "--max-new-tokens", str(args.max_new_tokens),
             "--max-seq-len", str(args.max_seq_len), "--output", str(run_dir),
             "--dump-checkpoints",
+            "--dtype", args.dtype,
         ]
         print(f"\n=== {name}: {prompt} ===", flush=True)
         subprocess.run(command, check=True)

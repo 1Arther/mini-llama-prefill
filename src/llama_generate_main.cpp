@@ -25,13 +25,15 @@ struct Args {
   int max_new_tokens = 16;
   int max_seq_len = 256;
   std::string output;
+  DType dtype = DType::Float32;
   bool dump_checkpoints = false;
 };
 
 void usage(const char* program) {
   std::cerr
       << "Usage: " << program << " --model-dir DIR --input-ids FILE --output DIR\n"
-      << "       [--max-new-tokens N] [--max-seq-len N] [--dump-checkpoints]\n";
+      << "       [--dtype fp32|bf16] [--max-new-tokens N] [--max-seq-len N]"
+         " [--dump-checkpoints]\n";
 }
 
 Args parse_args(int argc, char** argv) {
@@ -47,6 +49,7 @@ Args parse_args(int argc, char** argv) {
     else if (value == "--max-new-tokens") args.max_new_tokens = std::stoi(next());
     else if (value == "--max-seq-len") args.max_seq_len = std::stoi(next());
     else if (value == "--output") args.output = next();
+    else if (value == "--dtype") args.dtype = parse_dtype(next());
     else if (value == "--dump-checkpoints") args.dump_checkpoints = true;
     else if (value == "--help") {
       usage(argv[0]);
@@ -122,7 +125,8 @@ int main(int argc, char** argv) {
     fs::create_directories(args.output);
 
     const auto load_start = std::chrono::steady_clock::now();
-    LlamaForCausalLM runtime = LlamaForCausalLM::load(args.model_dir, args.max_seq_len);
+    LlamaForCausalLM runtime = LlamaForCausalLM::load(
+        args.model_dir, args.max_seq_len, args.dtype);
     const auto load_end = std::chrono::steady_clock::now();
     const double load_ms = std::chrono::duration<double, std::milli>(
         load_end - load_start).count();
@@ -148,6 +152,7 @@ int main(int argc, char** argv) {
     metrics << std::fixed << std::setprecision(6)
             << "{\n"
             << "  \"model\": \"" << cfg.model_name << "\",\n"
+            << "  \"dtype\": \"" << dtype_name(cfg.compute_dtype) << "\",\n"
             << "  \"prompt_length\": " << result.prompt_ids.size() << ",\n"
             << "  \"max_new_tokens\": " << args.max_new_tokens << ",\n"
             << "  \"generated_ids\": " << json_ids(result.generated_ids) << ",\n"
@@ -185,6 +190,7 @@ int main(int argc, char** argv) {
       std::ofstream meta(fs::path(args.output) / "meta.json");
       meta << "{\n"
            << "  \"model\": \"" << cfg.model_name << "\",\n"
+           << "  \"dtype\": \"" << dtype_name(cfg.compute_dtype) << "\",\n"
            << "  \"prompt_ids\": " << json_ids(result.prompt_ids) << ",\n"
            << "  \"generated_ids\": " << json_ids(result.generated_ids) << ",\n"
            << "  \"num_layers\": " << cfg.num_layers << ",\n"

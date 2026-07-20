@@ -43,11 +43,35 @@ def read_f32(path: pathlib.Path, shape):
     return torch.from_numpy(array.copy()).reshape(shape)
 
 
+def read_checkpoint(stage: pathlib.Path, filename: str, shape):
+    manifest_path = stage / "manifest.json"
+    if not manifest_path.exists():
+        return read_f32(stage / filename, shape)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = next((item for item in manifest["tensors"] if item["path"] == filename), None)
+    if entry is None:
+        raise RuntimeError(f"missing checkpoint manifest entry: {filename}")
+    if list(shape) != entry["shape"]:
+        raise RuntimeError(f"checkpoint shape mismatch for {filename}")
+    path = stage / filename
+    if entry["dtype"] == "float32":
+        return read_f32(path, shape)
+    if entry["dtype"] == "bfloat16":
+        raw = np.fromfile(path, dtype=np.uint16)
+        expected = int(np.prod(shape))
+        if raw.size != expected or path.stat().st_size != entry["bytes"]:
+            raise RuntimeError(f"BF16 checkpoint size mismatch for {filename}")
+        return torch.from_numpy(raw.copy()).view(torch.bfloat16).reshape(shape).float()
+    raise RuntimeError(f"unsupported checkpoint dtype: {entry['dtype']}")
+
+
 @dataclass
 class Error:
     max_abs: float
     mean_abs: float
     max_rel: float
+    cosine: float
+    finite: bool
 
 
 def error(actual: torch.Tensor, reference: torch.Tensor) -> Error:
@@ -55,15 +79,21 @@ def error(actual: torch.Tensor, reference: torch.Tensor) -> Error:
     reference = reference.detach().float().cpu()
     difference = (actual - reference).abs()
     relative = difference / reference.abs().clamp_min(1e-8)
-    return Error(float(difference.max()), float(difference.mean()), float(relative.max()))
+    cosine = torch.nn.functional.cosine_similarity(
+        actual.flatten(), reference.flatten(), dim=0, eps=1e-12)
+    return Error(
+        float(difference.max()), float(difference.mean()), float(relative.max()),
+        float(cosine), bool(torch.isfinite(actual).all()))
 
 
-def report(name: str, actual, reference, max_abs, mean_abs) -> bool:
+def report(name: str, actual, reference, max_abs, mean_abs, min_cosine=0.0) -> bool:
     stats = error(actual, reference)
-    passed = stats.max_abs <= max_abs and stats.mean_abs <= mean_abs
+    passed = (stats.finite and stats.max_abs <= max_abs and
+              stats.mean_abs <= mean_abs and stats.cosine >= min_cosine)
     print(
         f"{name:<32} max_abs={stats.max_abs:.6e} mean_abs={stats.mean_abs:.6e} "
-        f"max_rel={stats.max_rel:.6e} {'PASS' if passed else 'FAIL'}"
+        f"max_rel={stats.max_rel:.6e} cosine={stats.cosine:.8f} "
+        f"finite={stats.finite} {'PASS' if passed else 'FAIL'}"
     )
     return passed
 
@@ -195,6 +225,7 @@ def compare_artifacts(model, bundle: pathlib.Path, artifacts: pathlib.Path, manu
     prompt_ids = read_ids(artifacts / "prompt_ids.txt")
     generated_ids = read_ids(artifacts / "generated_ids.txt")
     selected = sorted({0, cfg["num_layers"] // 2, cfg["num_layers"] - 1})
+    is_bf16 = cfg["dtype"] == "bfloat16"
     success = True
 
     stages = [("prefill", prompt_ids)]
@@ -209,43 +240,71 @@ def compare_artifacts(model, bundle: pathlib.Path, artifacts: pathlib.Path, manu
         rows = len(sequence) if is_prefill else 1
         hidden = cfg["hidden_size"]
 
-        embedding = read_f32(stage / "embedding.bin", (rows, hidden))
+        embedding = read_checkpoint(stage, "embedding.bin", (rows, hidden))
         ref_embedding = reference["embedding"] if is_prefill else reference["embedding"][:, -1:, :]
-        success &= report("Embedding", embedding, ref_embedding.reshape(rows, hidden), 1e-7, 1e-8)
+        success &= report(
+            "Embedding", embedding, ref_embedding.reshape(rows, hidden),
+            0.0 if is_bf16 else 1e-7, 0.0 if is_bf16 else 1e-8,
+            1.0 if is_bf16 else 0.0)
 
         for layer in selected:
-            actual = read_f32(stage / f"layer_{layer:03d}.bin", (rows, hidden))
+            actual = read_checkpoint(stage, f"layer_{layer:03d}.bin", (rows, hidden))
             expected = reference["layers"][layer]
             if not is_prefill:
                 expected = expected[:, -1:, :]
-            abs_limit = 2e-3 if layer == 0 else 1e-2
-            mean_limit = 2e-5 if layer == 0 else 1e-4
+            if is_bf16:
+                if layer == 0:
+                    abs_limit, mean_limit, cosine_limit = 2e-2, 2e-4, 0.9999
+                elif layer == cfg["num_layers"] - 1:
+                    abs_limit, mean_limit, cosine_limit = 1e-1, 1e-3, 0.999
+                else:
+                    abs_limit, mean_limit, cosine_limit = 5e-2, 5e-4, 0.999
+            else:
+                abs_limit = 2e-3 if layer == 0 else 1e-2
+                mean_limit = 2e-5 if layer == 0 else 1e-4
+                cosine_limit = 0.0
             success &= report(
-                f"Layer {layer}", actual, expected.reshape(rows, hidden), abs_limit, mean_limit
+                f"Layer {layer}", actual, expected.reshape(rows, hidden),
+                abs_limit, mean_limit, cosine_limit
             )
 
             cache_shape = (cfg["kv_heads"], len(sequence), cfg["head_dim"])
-            actual_k = read_f32(stage / f"cache_k_layer_{layer:03d}.bin", cache_shape)
-            actual_v = read_f32(stage / f"cache_v_layer_{layer:03d}.bin", cache_shape)
+            actual_k = read_checkpoint(stage, f"cache_k_layer_{layer:03d}.bin", cache_shape)
+            actual_v = read_checkpoint(stage, f"cache_v_layer_{layer:03d}.bin", cache_shape)
             ref_k, ref_v = reference["caches"][layer]
-            success &= report(f"Layer {layer} K cache", actual_k, ref_k, 2e-3, 2e-5)
-            success &= report(f"Layer {layer} V cache", actual_v, ref_v, 2e-3, 2e-5)
+            cache_abs = 2e-2 if is_bf16 else 2e-3
+            cache_mean = 2e-4 if is_bf16 else 2e-5
+            cache_cosine = 0.999 if is_bf16 else 0.0
+            success &= report(
+                f"Layer {layer} K cache", actual_k, ref_k,
+                cache_abs, cache_mean, cache_cosine)
+            success &= report(
+                f"Layer {layer} V cache", actual_v, ref_v,
+                cache_abs, cache_mean, cache_cosine)
 
-        final_actual = read_f32(stage / "final_norm.bin", (rows, hidden))
+        final_actual = read_checkpoint(stage, "final_norm.bin", (rows, hidden))
         final_ref = reference["final_norm"]
         if not is_prefill:
             final_ref = final_ref[:, -1:, :]
-        success &= report("Final RMSNorm", final_actual, final_ref.reshape(rows, hidden), 1e-2, 1e-4)
+        success &= report(
+            "Final RMSNorm", final_actual, final_ref.reshape(rows, hidden),
+            1e-1 if is_bf16 else 1e-2, 1e-3 if is_bf16 else 1e-4,
+            0.999 if is_bf16 else 0.0)
 
-        logits = read_f32(stage / "logits.bin", (1, cfg["vocab_size"]))
-        success &= report("Last-token logits", logits, reference["logits"], 2e-2, 2e-4)
+        logits = read_checkpoint(stage, "logits.bin", (1, cfg["vocab_size"]))
+        success &= report(
+            "Last-token logits", logits, reference["logits"],
+            2e-1 if is_bf16 else 2e-2, 2e-3 if is_bf16 else 2e-4,
+            0.999 if is_bf16 else 0.0)
         actual_token = int((stage / "next_token.txt").read_text().strip())
         token_ok = actual_token == reference["token"]
         print(f"Argmax token                    CUDA={actual_token} HF={reference['token']} "
               f"{'PASS' if token_ok else 'FAIL'}")
         success &= token_ok
 
-    if manual:
+    if manual and is_bf16:
+        print("\n[manual full-model cross-check skipped for raw BF16 bundle]")
+    elif manual:
         print("\n[manual full-model cross-check]")
         manual_hidden, manual_logits = manual_full_reference(bundle, prompt_ids, cfg)
         hf = run_hf_reference(model, prompt_ids, selected, cfg)
@@ -256,10 +315,11 @@ def compare_artifacts(model, bundle: pathlib.Path, artifacts: pathlib.Path, manu
     return bool(success)
 
 
-def load_model(model_name: str, device: str):
+def load_model(model_name: str, device: str, dtype="fp32"):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    kwargs = {"torch_dtype": torch.float32}
+    torch_dtype = torch.float32 if dtype == "fp32" else torch.bfloat16
+    kwargs = {"torch_dtype": torch_dtype}
     try:
         model = AutoModelForCausalLM.from_pretrained(
             model_name, attn_implementation="eager", **kwargs
@@ -276,8 +336,9 @@ def main():
     parser.add_argument("--artifacts", required=True, type=pathlib.Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--manual", action="store_true")
+    parser.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32")
     args = parser.parse_args()
-    model = load_model(args.model, args.device)
+    model = load_model(args.model, args.device, args.dtype)
     if not compare_artifacts(model, args.bundle, args.artifacts, args.manual):
         raise SystemExit(1)
 

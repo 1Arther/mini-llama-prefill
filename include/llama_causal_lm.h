@@ -21,7 +21,8 @@ class LlamaForCausalLM {
 public:
   static LlamaForCausalLM load(
       const std::string& model_dir,
-      int max_seq_len);
+      int max_seq_len,
+      DType runtime_dtype = DType::Float32);
 
   GenerationResult generate(
       const std::vector<int32_t>& prompt_ids,
