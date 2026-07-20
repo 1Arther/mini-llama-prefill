@@ -52,6 +52,9 @@ target_link_libraries(attention_bench PRIVATE mini_llama_core)
 add_executable(decode_attention_bench benchmarks/decode_attention_bench.cu)
 target_link_libraries(decode_attention_bench PRIVATE mini_llama_core)
 
+add_executable(gemm_bench benchmarks/gemm_bench.cu)
+target_link_libraries(gemm_bench PRIVATE mini_llama_core)
+
 add_executable(decode_error_cases tests/decode_error_cases.cpp)
 target_link_libraries(decode_error_cases PRIVATE mini_llama_core)
 
@@ -115,6 +118,13 @@ add_test(
           ${CMAKE_SOURCE_DIR}/tests/run_split_kv_correctness.py
           $<TARGET_FILE:decode_attention_bench>
           --smoke
+)
+
+add_test(
+  NAME bf16_gemm_correctness
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_SOURCE_DIR}/tests/run_gemm_correctness.py
+          $<TARGET_FILE:gemm_bench>
 )
 
 add_test(

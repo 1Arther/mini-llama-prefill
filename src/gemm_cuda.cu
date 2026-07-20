@@ -3,6 +3,7 @@
 #include "cuda_context.h"
 #include "cuda_utils.cuh"
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace {
@@ -79,7 +80,14 @@ Tensor gemm_impl(
     throw std::runtime_error("unsupported GEMM dtype");
   }
 
+  const char* disable_tensor_cores = std::getenv("MINI_LLAMA_DISABLE_BF16_TENSOR_CORES");
+  const bool use_pedantic = disable_tensor_cores != nullptr &&
+                            disable_tensor_cores[0] != '\0' &&
+                            disable_tensor_cores[0] != '0';
   ScopedBf16MathMode math_mode(handle);
+  if (use_pedantic) {
+    CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_PEDANTIC_MATH));
+  }
   CUBLAS_CHECK(cublasGemmEx(
       handle,
       transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N,
@@ -98,8 +106,8 @@ Tensor gemm_impl(
       c.raw_data(),
       to_cuda_data_type(output_dtype),
       n,
-      CUBLAS_COMPUTE_32F,
-      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      use_pedantic ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F,
+      use_pedantic ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   return c;
 }
 
