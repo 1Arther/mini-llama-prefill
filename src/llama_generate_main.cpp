@@ -182,8 +182,11 @@ int main(int argc, char** argv) {
             << "  \"rope_cache_mb\": " << memory.rope_cache_mb << ",\n"
             << "  \"decode_workspace_mb\": " << memory.decode_workspace_mb << ",\n"
             << "  \"kv_cache_mb\": " << memory.kv_cache_mb << ",\n"
+            << "  \"final_cache_length\": " << result.final_cache_length << ",\n"
             << "  \"cuda_mallocs_during_inference\": "
-            << result.cuda_mallocs_during_inference << "\n"
+            << result.cuda_mallocs_during_inference << ",\n"
+            << "  \"cuda_frees_during_inference\": "
+            << result.cuda_frees_during_inference << "\n"
             << "}\n";
 
     if (args.dump_checkpoints) {
@@ -219,7 +222,10 @@ int main(int argc, char** argv) {
               << " ms\nDecode tokens/s: " << (decode_mean > 0.0 ? 1000.0 / decode_mean : 0.0)
               << "\nPeak GPU memory: " << result.peak_gpu_memory_mb << " MiB\n";
     std::cout << "cudaMalloc calls during measured inference: "
-              << result.cuda_mallocs_during_inference << '\n';
+              << result.cuda_mallocs_during_inference << '\n'
+              << "cudaFree calls during measured inference: "
+              << result.cuda_frees_during_inference << '\n'
+              << "Final KV cache length: " << result.final_cache_length << '\n';
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "error: " << error.what() << '\n';

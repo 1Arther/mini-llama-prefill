@@ -72,9 +72,13 @@ public:
     return system_allocations_.load();
   }
 
+  size_t system_frees() const noexcept {
+    return system_frees_.load();
+  }
+
   ~CudaTensorAllocator() {
     for (const auto& block : free_blocks_) {
-      cudaFree(block.second);
+      if (cudaFree(block.second) == cudaSuccess) ++system_frees_;
     }
   }
 
@@ -82,6 +86,7 @@ private:
   std::multimap<size_t, void*> free_blocks_;
   mutable std::mutex mutex_;
   std::atomic<size_t> system_allocations_{0};
+  std::atomic<size_t> system_frees_{0};
 };
 
 }  // namespace
@@ -411,6 +416,10 @@ void Tensor::release() {
 
 size_t cuda_tensor_system_allocation_count() {
   return CudaTensorAllocator::instance().system_allocations();
+}
+
+size_t cuda_tensor_system_free_count() {
+  return CudaTensorAllocator::instance().system_frees();
 }
 
 /**

@@ -311,3 +311,6 @@ private:
  * 新的系统级显存分配。缓存命中不会增加该计数。
  */
 size_t cuda_tensor_system_allocation_count();
+
+/** @brief 进程启动以来 Tensor 缓存分配器实际调用 cudaFree 的次数。 */
+size_t cuda_tensor_system_free_count();

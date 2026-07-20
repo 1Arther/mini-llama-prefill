@@ -13,7 +13,9 @@ struct GenerationResult {
   float prefill_ms = 0.0f;
   std::vector<float> decode_ms;
   double peak_gpu_memory_mb = 0.0;
+  int final_cache_length = 0;
   size_t cuda_mallocs_during_inference = 0;
+  size_t cuda_frees_during_inference = 0;
 };
 
 /** @brief 在 LlamaModel 之上实现严格 greedy 的 CausalLM 生成时序。 */

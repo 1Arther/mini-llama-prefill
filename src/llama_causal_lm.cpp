@@ -164,6 +164,7 @@ GenerationResult LlamaForCausalLM::generate(
       cfg.num_layers, 1, cfg.num_kv_heads, model_.runtime_max_seq_len(),
       cfg.head_dim, DeviceType::CUDA, cfg.compute_dtype);
   const size_t allocations_before_inference = cuda_tensor_system_allocation_count();
+  const size_t frees_before_inference = cuda_tensor_system_free_count();
 
   FullModelCheckpoints prefill_checkpoints;
   timer.start();
@@ -182,8 +183,11 @@ GenerationResult LlamaForCausalLM::generate(
   }
   if (first_token == cfg.eos_token_id) {
     result.stopped_on_eos = true;
+    result.final_cache_length = cache.length();
     result.cuda_mallocs_during_inference =
         cuda_tensor_system_allocation_count() - allocations_before_inference;
+    result.cuda_frees_during_inference =
+        cuda_tensor_system_free_count() - frees_before_inference;
     return result;
   }
 
@@ -216,6 +220,9 @@ GenerationResult LlamaForCausalLM::generate(
   }
   result.cuda_mallocs_during_inference =
       cuda_tensor_system_allocation_count() - allocations_before_inference;
+  result.cuda_frees_during_inference =
+      cuda_tensor_system_free_count() - frees_before_inference;
+  result.final_cache_length = cache.length();
   return result;
 }
 
