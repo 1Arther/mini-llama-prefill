@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把 Hugging Face LLaMA 权重导出为 C++/CUDA runtime 的 FP32 bundle。"""
+"""把 Hugging Face LLaMA 权重导出为 FP32 或真实 16-bit BF16 bundle。"""
 
 import argparse
 import hashlib
@@ -20,25 +20,49 @@ def sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def save_f32(root: pathlib.Path, relative: str, tensor: torch.Tensor, manifest: dict) -> None:
+def save_tensor(
+    root: pathlib.Path,
+    relative: str,
+    tensor: torch.Tensor,
+    dtype_name: str,
+    manifest: dict,
+) -> None:
     """写文件后重新读取并审计，避免 manifest 只描述写入前的内存对象。"""
-    array = tensor.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+    cpu = tensor.detach().to(device="cpu")
+    if dtype_name == "float32":
+        array = cpu.to(torch.float32).contiguous().numpy()
+        storage_dtype = np.float32
+        element_size = 4
+    elif dtype_name == "bfloat16":
+        # NumPy 没有通用 bfloat16 dtype；按 PyTorch BF16 的原始 uint16 位写出。
+        array = cpu.to(torch.bfloat16).contiguous().view(torch.uint16).numpy()
+        storage_dtype = np.uint16
+        element_size = 2
+    else:
+        raise RuntimeError(f"unsupported export dtype: {dtype_name}")
+
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     array.tofile(path)
 
-    actual = np.fromfile(path, dtype=np.float32)
-    expected_bytes = int(array.size * np.dtype(np.float32).itemsize)
+    actual = np.fromfile(path, dtype=storage_dtype)
+    expected_bytes = int(array.size * element_size)
     if path.stat().st_size != expected_bytes:
         raise RuntimeError(f"byte verification failed for {path}")
-    if actual.size != array.size or not np.isfinite(actual).all():
+    if dtype_name == "bfloat16":
+        finite = bool(torch.isfinite(
+            torch.from_numpy(actual.copy()).view(torch.bfloat16).float()).all())
+    else:
+        finite = bool(np.isfinite(actual).all())
+    if actual.size != array.size or not finite:
         raise RuntimeError(f"finite/numel verification failed for {path}")
 
     manifest["files"].append({
         "path": relative,
-        "shape": list(array.shape),
+        "shape": list(tensor.shape),
         "numel": int(array.size),
-        "dtype": "float32",
+        "dtype": dtype_name,
+        "element_size": element_size,
         "bytes": expected_bytes,
         "sha256": sha256_file(path),
         "finite": True,
@@ -108,6 +132,7 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
@@ -115,7 +140,8 @@ def main() -> None:
     output = pathlib.Path(args.output)
     prepare_output(output, args.force)
 
-    kwargs = {"torch_dtype": torch.float32}
+    torch_dtype = torch.float32 if args.dtype == "float32" else torch.bfloat16
+    kwargs = {"torch_dtype": torch_dtype}
     try:
         model = AutoModelForCausalLM.from_pretrained(
             args.model, attn_implementation="eager", **kwargs)
@@ -135,7 +161,8 @@ def main() -> None:
     cfg = {
         "model_name": args.model,
         "model_type": config.model_type,
-        "dtype": "float32",
+        "dtype": args.dtype,
+        "element_size": 4 if args.dtype == "float32" else 2,
         "vocab_size": int(config.vocab_size),
         "hidden_size": hidden,
         "intermediate_size": int(config.intermediate_size),
@@ -160,13 +187,14 @@ def main() -> None:
     }
     manifest = {"bundle_version": 2, "config": cfg, "files": []}
 
-    save_f32(output, "embed_tokens.bin", model.model.embed_tokens.weight, manifest)
-    save_f32(output, "final_norm.bin", model.model.norm.weight, manifest)
+    save_tensor(output, "embed_tokens.bin", model.model.embed_tokens.weight, args.dtype, manifest)
+    save_tensor(output, "final_norm.bin", model.model.norm.weight, args.dtype, manifest)
     if not tie_embeddings:
-        save_f32(
+        save_tensor(
             output,
             "lm_head.bin",
             model.lm_head.weight.detach().float().t().contiguous(),
+            args.dtype,
             manifest,
         )
 
@@ -185,14 +213,14 @@ def main() -> None:
         wq = attention.q_proj.weight.detach().float().t().contiguous()
         wk = attention.k_proj.weight.detach().float().t().contiguous()
         wv = attention.v_proj.weight.detach().float().t().contiguous()
-        save_f32(output, f"{prefix}/rms1.bin", layer.input_layernorm.weight, manifest)
-        save_f32(output, f"{prefix}/rms2.bin", layer.post_attention_layernorm.weight, manifest)
-        save_f32(output, f"{prefix}/wqkv.bin", torch.cat((wq, wk, wv), dim=1), manifest)
+        save_tensor(output, f"{prefix}/rms1.bin", layer.input_layernorm.weight, args.dtype, manifest)
+        save_tensor(output, f"{prefix}/rms2.bin", layer.post_attention_layernorm.weight, args.dtype, manifest)
+        save_tensor(output, f"{prefix}/wqkv.bin", torch.cat((wq, wk, wv), dim=1), args.dtype, manifest)
         del wq, wk, wv
-        save_f32(output, f"{prefix}/wo.bin", attention.o_proj.weight.float().t(), manifest)
-        save_f32(output, f"{prefix}/wgate.bin", mlp.gate_proj.weight.float().t(), manifest)
-        save_f32(output, f"{prefix}/wup.bin", mlp.up_proj.weight.float().t(), manifest)
-        save_f32(output, f"{prefix}/wdown.bin", mlp.down_proj.weight.float().t(), manifest)
+        save_tensor(output, f"{prefix}/wo.bin", attention.o_proj.weight.float().t(), args.dtype, manifest)
+        save_tensor(output, f"{prefix}/wgate.bin", mlp.gate_proj.weight.float().t(), args.dtype, manifest)
+        save_tensor(output, f"{prefix}/wup.bin", mlp.up_proj.weight.float().t(), args.dtype, manifest)
+        save_tensor(output, f"{prefix}/wdown.bin", mlp.down_proj.weight.float().t(), args.dtype, manifest)
         print(f"exported layer {index + 1}/{num_layers}")
 
     def cfg_text(value):
@@ -207,7 +235,7 @@ def main() -> None:
     (output / "manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    print(f"exported full FP32 model to {output.resolve()}")
+    print(f"exported full {args.dtype} model to {output.resolve()}")
     print(json.dumps(cfg, indent=2, ensure_ascii=False))
 
 

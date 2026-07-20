@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -47,21 +48,21 @@ public:
     return allocator;
   }
 
-  float* allocate(size_t bytes) {
+  void* allocate(size_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto range = free_blocks_.equal_range(bytes);
     if (range.first != range.second) {
-      float* pointer = static_cast<float*>(range.first->second);
+      void* pointer = range.first->second;
       free_blocks_.erase(range.first);
       return pointer;
     }
-    float* pointer = nullptr;
+    void* pointer = nullptr;
     CHECK_CUDA(cudaMalloc(&pointer, bytes));
     ++system_allocations_;
     return pointer;
   }
 
-  void release(float* pointer, size_t bytes) noexcept {
+  void release(void* pointer, size_t bytes) noexcept {
     if (!pointer) return;
     std::lock_guard<std::mutex> lock(mutex_);
     free_blocks_.emplace(bytes, pointer);
@@ -71,9 +72,13 @@ public:
     return system_allocations_.load();
   }
 
+  size_t system_frees() const noexcept {
+    return system_frees_.load();
+  }
+
   ~CudaTensorAllocator() {
     for (const auto& block : free_blocks_) {
-      cudaFree(block.second);
+      if (cudaFree(block.second) == cudaSuccess) ++system_frees_;
     }
   }
 
@@ -81,9 +86,40 @@ private:
   std::multimap<size_t, void*> free_blocks_;
   mutable std::mutex mutex_;
   std::atomic<size_t> system_allocations_{0};
+  std::atomic<size_t> system_frees_{0};
 };
 
 }  // namespace
+
+std::size_t dtype_size(DType dtype) {
+  switch (dtype) {
+    case DType::Float32: return 4;
+    case DType::BFloat16: return 2;
+  }
+  throw std::runtime_error("unsupported tensor dtype");
+}
+
+const char* dtype_name(DType dtype) {
+  switch (dtype) {
+    case DType::Float32: return "float32";
+    case DType::BFloat16: return "bfloat16";
+  }
+  return "unknown";
+}
+
+cudaDataType_t to_cuda_data_type(DType dtype) {
+  switch (dtype) {
+    case DType::Float32: return CUDA_R_32F;
+    case DType::BFloat16: return CUDA_R_16BF;
+  }
+  throw std::runtime_error("unsupported CUDA tensor dtype");
+}
+
+DType parse_dtype(const std::string& value) {
+  if (value == "float32" || value == "fp32") return DType::Float32;
+  if (value == "bfloat16" || value == "bf16") return DType::BFloat16;
+  throw std::runtime_error("unsupported dtype: " + value);
+}
 
 /**
  * @brief 默认构造空 Tensor。
@@ -97,6 +133,7 @@ private:
 Tensor::Tensor()
     : data_(nullptr),
       numel_(0),
+      dtype_(DType::Float32),
       device_(DeviceType::CPU) {}
 
 /**
@@ -104,10 +141,12 @@ Tensor::Tensor()
  */
 Tensor::Tensor(
     const std::vector<int>& shape,
-    DeviceType device)
+    DeviceType device,
+    DType dtype)
     : data_(nullptr),
       shape_(shape),
       numel_(calc_numel(shape)),
+      dtype_(dtype),
       device_(device) {
 
   allocate();
@@ -129,6 +168,7 @@ Tensor::Tensor(Tensor&& other) noexcept
     : data_(other.data_),
       shape_(std::move(other.shape_)),
       numel_(other.numel_),
+      dtype_(other.dtype_),
       device_(other.device_) {
 
   // 防止 other 析构时重复释放内存。
@@ -149,6 +189,7 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
     data_ = other.data_;
     shape_ = std::move(other.shape_);
     numel_ = other.numel_;
+    dtype_ = other.dtype_;
     device_ = other.device_;
 
     other.data_ = nullptr;
@@ -159,12 +200,21 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
 }
 
 float* Tensor::data() {
-  return data_;
+  if (dtype_ != DType::Float32) {
+    throw std::runtime_error("Tensor::data<float> requires float32 dtype");
+  }
+  return static_cast<float*>(data_);
 }
 
 const float* Tensor::data() const {
-  return data_;
+  if (dtype_ != DType::Float32) {
+    throw std::runtime_error("Tensor::data<float> requires float32 dtype");
+  }
+  return static_cast<const float*>(data_);
 }
+
+void* Tensor::raw_data() { return data_; }
+const void* Tensor::raw_data() const { return data_; }
 
 const std::vector<int>& Tensor::shape() const {
   return shape_;
@@ -173,6 +223,10 @@ const std::vector<int>& Tensor::shape() const {
 size_t Tensor::numel() const {
   return numel_;
 }
+
+size_t Tensor::nbytes() const { return numel_ * dtype_size(dtype_); }
+
+DType Tensor::dtype() const { return dtype_; }
 
 DeviceType Tensor::device() const {
   return device_;
@@ -192,6 +246,10 @@ DeviceType Tensor::device() const {
 void Tensor::from_host(
     const std::vector<float>& host_data) {
 
+  if (dtype_ != DType::Float32) {
+    throw std::runtime_error("Tensor::from_host(vector<float>) requires float32 dtype");
+  }
+
   if (host_data.size() != numel_) {
     throw std::runtime_error(
         "Tensor::from_host size mismatch");
@@ -201,13 +259,27 @@ void Tensor::from_host(
     std::copy(
         host_data.begin(),
         host_data.end(),
-        data_);
+        static_cast<float*>(data_));
   } else {
     CHECK_CUDA(cudaMemcpy(
         data_,
         host_data.data(),
-        numel_ * sizeof(float),
+        nbytes(),
         cudaMemcpyHostToDevice));
+  }
+}
+
+void Tensor::from_host_bytes(const void* host_data, size_t bytes) {
+  if (bytes != nbytes()) {
+    throw std::runtime_error("Tensor::from_host_bytes byte count mismatch");
+  }
+  if (bytes != 0 && host_data == nullptr) {
+    throw std::runtime_error("Tensor::from_host_bytes received null data");
+  }
+  if (device_ == DeviceType::CPU) {
+    std::memcpy(data_, host_data, bytes);
+  } else {
+    CHECK_CUDA(cudaMemcpy(data_, host_data, bytes, cudaMemcpyHostToDevice));
   }
 }
 
@@ -221,21 +293,35 @@ void Tensor::from_host(
  * - 调试输出
  */
 std::vector<float> Tensor::to_host() const {
+  if (dtype_ != DType::Float32) {
+    throw std::runtime_error("Tensor::to_host requires float32 dtype");
+  }
   std::vector<float> host(numel_);
 
   if (device_ == DeviceType::CPU) {
+    const float* typed = static_cast<const float*>(data_);
     std::copy(
-        data_,
-        data_ + numel_,
+        typed,
+        typed + numel_,
         host.begin());
   } else {
     CHECK_CUDA(cudaMemcpy(
         host.data(),
         data_,
-        numel_ * sizeof(float),
+        nbytes(),
         cudaMemcpyDeviceToHost));
   }
 
+  return host;
+}
+
+std::vector<std::uint8_t> Tensor::to_host_bytes() const {
+  std::vector<std::uint8_t> host(nbytes());
+  if (device_ == DeviceType::CPU) {
+    std::memcpy(host.data(), data_, nbytes());
+  } else {
+    CHECK_CUDA(cudaMemcpy(host.data(), data_, nbytes(), cudaMemcpyDeviceToHost));
+  }
   return host;
 }
 
@@ -257,15 +343,27 @@ std::vector<float> Tensor::to_host() const {
  * 或者 value == 0 时使用 cudaMemset。
  */
 void Tensor::fill(float value) {
+  if (dtype_ != DType::Float32) {
+    if (value == 0.0f) {
+      if (device_ == DeviceType::CPU) {
+        std::memset(data_, 0, nbytes());
+      } else {
+        CHECK_CUDA(cudaMemset(data_, 0, nbytes()));
+      }
+      return;
+    }
+    throw std::runtime_error("non-zero Tensor::fill currently requires float32 dtype");
+  }
   if (device_ == DeviceType::CPU) {
-    std::fill(data_, data_ + numel_, value);
+    float* typed = static_cast<float*>(data_);
+    std::fill(typed, typed + numel_, value);
   } else {
     std::vector<float> host(numel_, value);
 
     CHECK_CUDA(cudaMemcpy(
         data_,
         host.data(),
-        numel_ * sizeof(float),
+        nbytes(),
         cudaMemcpyHostToDevice));
   }
 }
@@ -293,9 +391,9 @@ void Tensor::allocate() {
   }
 
   if (device_ == DeviceType::CPU) {
-    data_ = new float[numel_];
+    data_ = new std::uint8_t[nbytes()];
   } else {
-    data_ = CudaTensorAllocator::instance().allocate(numel_ * sizeof(float));
+    data_ = CudaTensorAllocator::instance().allocate(nbytes());
   }
 }
 
@@ -308,9 +406,9 @@ void Tensor::release() {
   }
 
   if (device_ == DeviceType::CPU) {
-    delete[] data_;
+    delete[] static_cast<std::uint8_t*>(data_);
   } else {
-    CudaTensorAllocator::instance().release(data_, numel_ * sizeof(float));
+    CudaTensorAllocator::instance().release(data_, nbytes());
   }
 
   data_ = nullptr;
@@ -318,6 +416,10 @@ void Tensor::release() {
 
 size_t cuda_tensor_system_allocation_count() {
   return CudaTensorAllocator::instance().system_allocations();
+}
+
+size_t cuda_tensor_system_free_count() {
+  return CudaTensorAllocator::instance().system_frees();
 }
 
 /**

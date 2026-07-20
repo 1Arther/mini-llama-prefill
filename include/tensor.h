@@ -1,7 +1,21 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <string>
 #include <vector>
+
+#include <library_types.h>
+
+enum class DType {
+    Float32,
+    BFloat16
+};
+
+std::size_t dtype_size(DType dtype);
+const char* dtype_name(DType dtype);
+cudaDataType_t to_cuda_data_type(DType dtype);
+DType parse_dtype(const std::string& value);
 
 /**
  * @brief Tensor 所在设备类型。
@@ -66,7 +80,8 @@ public:
      */
     Tensor(
         const std::vector<int>& shape,
-        DeviceType device);
+        DeviceType device,
+        DType dtype = DType::Float32);
 
     /**
      * @brief 析构函数。
@@ -134,6 +149,10 @@ public:
      */
     const float* data() const;
 
+    /** @brief 未解释类型的存储地址，供显式 dtype dispatch 的 CUDA wrapper 使用。 */
+    void* raw_data();
+    const void* raw_data() const;
+
     /**
      * @brief 获取 Tensor shape。
      *
@@ -153,6 +172,11 @@ public:
      * @return Tensor 元素数量。
      */
     size_t numel() const;
+
+    /** @brief Tensor 实际占用的字节数。 */
+    size_t nbytes() const;
+
+    DType dtype() const;
 
     /**
      * @brief 获取 Tensor 所在设备。
@@ -178,6 +202,9 @@ public:
      */
     void from_host(const std::vector<float>& host_data);
 
+    /** @brief 按原始 runtime dtype 拷贝，字节数必须严格等于 nbytes()。 */
+    void from_host_bytes(const void* host_data, size_t bytes);
+
     /**
      * @brief 将 Tensor 数据拷回 host。
      *
@@ -190,6 +217,8 @@ public:
      * @return CPU 端 float vector。
      */
     std::vector<float> to_host() const;
+
+    std::vector<std::uint8_t> to_host_bytes() const;
 
     /**
      * @brief 将所有元素设置为相同值。
@@ -247,7 +276,7 @@ private:
      * 对 CPU Tensor 是 host pointer。
      * 对 CUDA Tensor 是 device pointer。
      */
-    float* data_;
+    void* data_;
 
     /**
      * @brief Tensor 形状。
@@ -267,6 +296,8 @@ private:
      */
     size_t numel_;
 
+    DType dtype_;
+
     /**
      * @brief Tensor 所在设备。
      */
@@ -280,3 +311,6 @@ private:
  * 新的系统级显存分配。缓存命中不会增加该计数。
  */
 size_t cuda_tensor_system_allocation_count();
+
+/** @brief 进程启动以来 Tensor 缓存分配器实际调用 cudaFree 的次数。 */
+size_t cuda_tensor_system_free_count();

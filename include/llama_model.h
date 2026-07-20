@@ -12,7 +12,12 @@
 
 struct HostTensorCheckpoint {
   std::vector<int> shape;
-  std::vector<float> values;
+  DType dtype = DType::Float32;
+  std::vector<std::uint8_t> bytes;
+
+  size_t numel() const {
+    return bytes.size() / dtype_size(dtype);
+  }
 };
 
 /** @brief 单个 Prefill/Decode 步骤的全模型 correctness checkpoint。 */
@@ -45,7 +50,8 @@ class LlamaModel {
 public:
   static LlamaModel load_from_bundle(
       const std::string& model_dir,
-      int runtime_max_seq_len);
+      int runtime_max_seq_len,
+      DType runtime_dtype = DType::Float32);
 
   LlamaModel(LlamaModel&&) noexcept = default;
   LlamaModel& operator=(LlamaModel&&) noexcept = default;

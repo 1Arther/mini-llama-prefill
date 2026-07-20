@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "cuda_utils.cuh"
+#include "dtype_cuda.cuh"
 
 #include <cstdint>
 #include <stdexcept>
@@ -102,6 +103,36 @@ __global__ void rmsnorm_scalar_kernel(
 
   for (int i = tid; i < hidden; i += blockDim.x) {
     output[base + i] = input[base + i] * inv_rms * weight[i];
+  }
+}
+
+__global__ void rmsnorm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ output,
+    int rows,
+    int hidden,
+    float eps) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (row >= rows) return;
+  const long long base = static_cast<long long>(row) * hidden;
+  __shared__ float warp_sums[kMaxWarps];
+  __shared__ float inv_rms;
+  float square_sum = 0.0f;
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    const float x = load_as_float(input, base + i);
+    square_sum += x * x;
+  }
+  const float total_sum = block_reduce_sum(square_sum, warp_sums);
+  if (tid == 0) {
+    inv_rms = rsqrtf(total_sum / static_cast<float>(hidden) + eps);
+  }
+  __syncthreads();
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    const float value = load_as_float(input, base + i) * inv_rms *
+                        load_as_float(weight, i);
+    store_from_float(output, base + i, value);
   }
 }
 
@@ -226,6 +257,41 @@ __global__ void add_rmsnorm_fused_scalar_kernel(
   }
 }
 
+__global__ void add_rmsnorm_fused_bf16_kernel(
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ norm,
+    __nv_bfloat16* __restrict__ residual_out,
+    int rows,
+    int hidden,
+    float eps) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (row >= rows) return;
+  const long long base = static_cast<long long>(row) * hidden;
+  __shared__ float warp_sums[kMaxWarps];
+  __shared__ float inv_rms;
+  float square_sum = 0.0f;
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    const float value = load_as_float(input, base + i) +
+                        load_as_float(residual, base + i);
+    square_sum += value * value;
+  }
+  const float total_sum = block_reduce_sum(square_sum, warp_sums);
+  if (tid == 0) {
+    inv_rms = rsqrtf(total_sum / static_cast<float>(hidden) + eps);
+  }
+  __syncthreads();
+  for (int i = tid; i < hidden; i += blockDim.x) {
+    const float value = load_as_float(input, base + i) +
+                        load_as_float(residual, base + i);
+    store_from_float(residual_out, base + i, value);
+    store_from_float(norm, base + i,
+                     value * inv_rms * load_as_float(weight, i));
+  }
+}
+
 // ============================================================
 // Add + RMSNorm: float4 fused
 // ============================================================
@@ -337,6 +403,10 @@ void validate_rmsnorm_inputs(
   assert_cuda_tensor(input);
   assert_cuda_tensor(weight);
 
+  if (input.dtype() != weight.dtype()) {
+    throw std::runtime_error("RMSNorm input and weight dtypes must match");
+  }
+
   if (input.shape().empty()) {
     throw std::runtime_error("RMSNorm input shape cannot be empty");
   }
@@ -373,7 +443,16 @@ Tensor rmsnorm_cuda_forward(
   const int hidden = input.shape().back();
   const int rows = static_cast<int>(input.numel() / hidden);
 
-  Tensor out(input.shape(), DeviceType::CUDA);
+  Tensor out(input.shape(), DeviceType::CUDA, input.dtype());
+
+  if (input.dtype() == DType::BFloat16) {
+    rmsnorm_bf16_kernel<<<rows, kThreads>>>(
+        static_cast<const __nv_bfloat16*>(input.raw_data()),
+        static_cast<const __nv_bfloat16*>(weight.raw_data()),
+        static_cast<__nv_bfloat16*>(out.raw_data()), rows, hidden, eps);
+    CHECK_CUDA(cudaGetLastError());
+    return out;
+  }
 
   const bool use_vec4 = can_use_vec4(
       input.data(),
@@ -417,13 +496,28 @@ AddRmsNormResult add_rmsnorm_fused_cuda_forward(
     throw std::runtime_error(
         "Add + RMSNorm input and residual shapes must match");
   }
+  if (residual.dtype() != input.dtype()) {
+    throw std::runtime_error("Add + RMSNorm input dtypes must match");
+  }
 
   const int hidden = input.shape().back();
   const int rows = static_cast<int>(input.numel() / hidden);
 
   AddRmsNormResult result{
-      Tensor(input.shape(), DeviceType::CUDA),
-      Tensor(input.shape(), DeviceType::CUDA)};
+      Tensor(input.shape(), DeviceType::CUDA, input.dtype()),
+      Tensor(input.shape(), DeviceType::CUDA, input.dtype())};
+
+  if (input.dtype() == DType::BFloat16) {
+    add_rmsnorm_fused_bf16_kernel<<<rows, kThreads>>>(
+        static_cast<const __nv_bfloat16*>(input.raw_data()),
+        static_cast<const __nv_bfloat16*>(residual.raw_data()),
+        static_cast<const __nv_bfloat16*>(weight.raw_data()),
+        static_cast<__nv_bfloat16*>(result.norm.raw_data()),
+        static_cast<__nv_bfloat16*>(result.residual.raw_data()),
+        rows, hidden, eps);
+    CHECK_CUDA(cudaGetLastError());
+    return result;
+  }
 
   const bool use_vec4 =
       can_use_vec4(

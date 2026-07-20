@@ -23,11 +23,14 @@ namespace {
 Tensor make_weight(
     const std::vector<int>& shape,
     DeviceType device,
-    const std::vector<float>& values) {
+    const HostTensorData& values) {
 
-  Tensor t(shape, device);
+  Tensor t(shape, device, values.dtype);
 
-  t.from_host(values);
+  if (t.numel() != values.size()) {
+    throw std::runtime_error("weight shape and host storage size mismatch");
+  }
+  t.from_host_bytes(values.data(), values.nbytes());
 
   return t;
 }
@@ -183,7 +186,8 @@ TransformerBlockLayer::TransformerBlockLayer(
       max_seq_len_,
       head_dim,
       128,
-      cfg_.device);
+      cfg_.device,
+      cfg_.compute_dtype);
 }
 
 /**

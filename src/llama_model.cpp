@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -23,14 +24,17 @@ namespace {
 
 constexpr double kMiB = 1024.0 * 1024.0;
 
-Tensor device_tensor(const std::vector<int>& shape, const std::vector<float>& host) {
-  Tensor tensor(shape, DeviceType::CUDA);
-  tensor.from_host(host);
+Tensor device_tensor(const std::vector<int>& shape, const HostTensorData& host) {
+  Tensor tensor(shape, DeviceType::CUDA, host.dtype);
+  if (tensor.numel() != host.size()) {
+    throw std::runtime_error("model tensor host storage size mismatch");
+  }
+  tensor.from_host_bytes(host.data(), host.nbytes());
   return tensor;
 }
 
 HostTensorCheckpoint capture_tensor(const Tensor& tensor) {
-  return HostTensorCheckpoint{tensor.shape(), tensor.to_host()};
+  return HostTensorCheckpoint{tensor.shape(), tensor.dtype(), tensor.to_host_bytes()};
 }
 
 std::vector<int> checkpoint_layers(int num_layers) {
@@ -57,16 +61,18 @@ HostTensorCheckpoint capture_valid_cache(const Tensor& tensor, int valid_len) {
     throw std::runtime_error("cache checkpoint valid length is out of range");
   }
 
-  const std::vector<float> full = tensor.to_host();
-  std::vector<float> packed(static_cast<size_t>(heads) * valid_len * head_dim);
+  const std::vector<std::uint8_t> full = tensor.to_host_bytes();
+  const size_t element_size = dtype_size(tensor.dtype());
+  std::vector<std::uint8_t> packed(
+      static_cast<size_t>(heads) * valid_len * head_dim * element_size);
   for (int head = 0; head < heads; ++head) {
-    const size_t source = static_cast<size_t>(head) * max_seq_len * head_dim;
-    const size_t destination = static_cast<size_t>(head) * valid_len * head_dim;
-    std::copy_n(full.begin() + static_cast<std::ptrdiff_t>(source),
-                static_cast<size_t>(valid_len) * head_dim,
-                packed.begin() + static_cast<std::ptrdiff_t>(destination));
+    const size_t source = static_cast<size_t>(head) * max_seq_len * head_dim * element_size;
+    const size_t destination = static_cast<size_t>(head) * valid_len * head_dim * element_size;
+    const size_t copy_bytes = static_cast<size_t>(valid_len) * head_dim * element_size;
+    std::memcpy(packed.data() + destination, full.data() + source, copy_bytes);
   }
-  return HostTensorCheckpoint{{heads, valid_len, head_dim}, std::move(packed)};
+  return HostTensorCheckpoint{
+      {heads, valid_len, head_dim}, tensor.dtype(), std::move(packed)};
 }
 
 double bytes_to_mb(size_t bytes) { return static_cast<double>(bytes) / kMiB; }
@@ -75,11 +81,17 @@ double bytes_to_mb(size_t bytes) { return static_cast<double>(bytes) / kMiB; }
 
 LlamaModel LlamaModel::load_from_bundle(
     const std::string& model_dir,
-    int runtime_max_seq_len) {
+    int runtime_max_seq_len,
+    DType runtime_dtype) {
   // 提前创建全局 cuBLAS handle，使 lazy init 不污染随后记录的推理延迟。
   (void)CudaContext::instance();
   LlamaModelBundle bundle = load_llama_model_bundle(model_dir);
   const auto& cfg = bundle.config;
+  if (cfg.compute_dtype != runtime_dtype) {
+    throw std::runtime_error(
+        std::string("runtime dtype ") + dtype_name(runtime_dtype) +
+        " does not match bundle dtype " + dtype_name(cfg.compute_dtype));
+  }
   if (runtime_max_seq_len <= 0 || runtime_max_seq_len > cfg.max_position_embeddings) {
     throw std::runtime_error(
         "runtime max sequence length must be within model max_position_embeddings");
@@ -99,18 +111,18 @@ LlamaModel LlamaModel::load_from_bundle(
     auto host = load_llama_model_tensor(
         bundle, "embed_tokens.bin", {cfg.vocab_size, cfg.hidden_size});
     model.embedding_weight_ = device_tensor({cfg.vocab_size, cfg.hidden_size}, host);
-    model.memory_stats_.embedding_mb = bytes_to_mb(host.size() * sizeof(float));
+    model.memory_stats_.embedding_mb = bytes_to_mb(host.nbytes());
   }
   {
     auto host = load_llama_model_tensor(bundle, "final_norm.bin", {cfg.hidden_size});
     model.final_norm_weight_ = device_tensor({cfg.hidden_size}, host);
-    model.memory_stats_.final_norm_mb = bytes_to_mb(host.size() * sizeof(float));
+    model.memory_stats_.final_norm_mb = bytes_to_mb(host.nbytes());
   }
   if (!cfg.tie_word_embeddings) {
     auto host = load_llama_model_tensor(
         bundle, "lm_head.bin", {cfg.hidden_size, cfg.vocab_size});
     model.lm_head_weight_ = device_tensor({cfg.hidden_size, cfg.vocab_size}, host);
-    model.memory_stats_.lm_head_mb = bytes_to_mb(host.size() * sizeof(float));
+    model.memory_stats_.lm_head_mb = bytes_to_mb(host.nbytes());
   }
 
   model.rope_cache_ = std::make_shared<RopeCache>(
@@ -135,6 +147,7 @@ LlamaModel LlamaModel::load_from_bundle(
   block_cfg.rope_theta = cfg.rope_theta;
   block_cfg.rope_style = cfg.rope_style;
   block_cfg.device = DeviceType::CUDA;
+  block_cfg.compute_dtype = cfg.compute_dtype;
 
   model.layers_.reserve(static_cast<size_t>(cfg.num_layers));
   size_t decoder_weight_bytes = 0;
@@ -142,9 +155,9 @@ LlamaModel LlamaModel::load_from_bundle(
     // 临时 TransformerBlockWeights 在本次循环末尾销毁，不累计 1.1B host 参数。
     TransformerBlockWeights weights = load_llama_model_layer_weights(bundle, layer);
     decoder_weight_bytes +=
-        (weights.rms1.size() + weights.rms2.size() + weights.wqkv.size() +
-         weights.wo.size() + weights.wgate.size() + weights.wup.size() +
-         weights.wdown.size()) * sizeof(float);
+        weights.rms1.nbytes() + weights.rms2.nbytes() + weights.wqkv.nbytes() +
+        weights.wo.nbytes() + weights.wgate.nbytes() + weights.wup.nbytes() +
+        weights.wdown.nbytes();
     model.layers_.push_back(std::make_unique<TransformerBlockLayer>(
         block_cfg, weights, model.rope_cache_));
     std::cout << "Loaded decoder layer " << layer + 1 << '/' << cfg.num_layers << "\n";
@@ -160,7 +173,7 @@ LlamaModel LlamaModel::load_from_bundle(
       workspace_floats_per_layer * cfg.num_layers * sizeof(float));
   model.memory_stats_.kv_cache_mb = bytes_to_mb(
       static_cast<size_t>(2) * cfg.num_layers * cfg.num_kv_heads *
-      runtime_max_seq_len * cfg.head_dim * sizeof(float));
+      runtime_max_seq_len * cfg.head_dim * dtype_size(cfg.compute_dtype));
 
   void* token_storage = nullptr;
   CHECK_CUDA_MODEL(cudaMalloc(
@@ -273,7 +286,7 @@ Tensor LlamaModel::compute_last_token_logits(const Tensor& final_hidden) {
   if (config_.tie_word_embeddings) {
     return gemm_cuda_forward_transpose_b(last, embedding_weight_);
   }
-  return gemm_cuda_forward(last, lm_head_weight_);
+  return gemm_cuda_forward_fp32_output(last, lm_head_weight_);
 }
 
 void LlamaModel::capture_cache_checkpoints(

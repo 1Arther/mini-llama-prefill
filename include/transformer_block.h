@@ -7,6 +7,10 @@
 #include "rope_cache.h"
 
 #include <memory>
+#include <cstring>
+#include <cstdint>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 /**
@@ -135,6 +139,9 @@ struct TransformerBlockConfig {
      * 当前默认 CUDA。
      */
     DeviceType device = DeviceType::CUDA;
+
+    /** @brief v11 仅允许权重、activation、KV cache 使用同一 runtime dtype。 */
+    DType compute_dtype = DType::Float32;
 };
 
 /**
@@ -149,6 +156,70 @@ struct TransformerBlockConfig {
  * - C++ 读取为 vector<float>
  * - 再传入本结构
  */
+struct HostTensorData {
+    DType dtype = DType::Float32;
+    std::vector<float> float_values;
+    std::vector<std::uint8_t> bytes;
+
+    HostTensorData() = default;
+    HostTensorData(std::vector<float> values) { *this = std::move(values); }
+
+    HostTensorData& operator=(std::vector<float> values) {
+        dtype = DType::Float32;
+        float_values = std::move(values);
+        bytes.clear();
+        return *this;
+    }
+
+    void resize(size_t count) {
+        require_float32();
+        float_values.resize(count);
+    }
+
+    void assign(size_t count, float value) {
+        require_float32();
+        float_values.assign(count, value);
+    }
+
+    float& operator[](size_t index) {
+        require_float32();
+        return float_values[index];
+    }
+
+    const float& operator[](size_t index) const {
+        require_float32();
+        return float_values[index];
+    }
+
+    size_t size() const {
+        return dtype == DType::Float32
+            ? float_values.size()
+            : bytes.size() / dtype_size(dtype);
+    }
+
+    size_t nbytes() const { return size() * dtype_size(dtype); }
+
+    const void* data() const {
+        return dtype == DType::Float32
+            ? static_cast<const void*>(float_values.data())
+            : static_cast<const void*>(bytes.data());
+    }
+
+    const std::vector<float>& as_float32() const {
+        require_float32();
+        return float_values;
+    }
+
+    operator const std::vector<float>&() const { return as_float32(); }
+
+private:
+    void require_float32() const {
+        if (dtype != DType::Float32) {
+            throw std::runtime_error("HostTensorData float access requires float32 dtype");
+        }
+    }
+};
+
 struct TransformerBlockWeights {
     /**
      * @brief 第一处 RMSNorm 权重。
@@ -157,7 +228,7 @@ struct TransformerBlockWeights {
      *
      * [hidden]
      */
-    std::vector<float> rms1;
+    HostTensorData rms1;
 
     /**
      * @brief 第二处 RMSNorm 权重。
@@ -166,7 +237,7 @@ struct TransformerBlockWeights {
      *
      * [hidden]
      */
-    std::vector<float> rms2;
+    HostTensorData rms2;
 
     /**
      * @brief QKV 投影权重。
@@ -184,7 +255,7 @@ struct TransformerBlockWeights {
      *
      * [B*T, 3*hidden]
      */
-    std::vector<float> wqkv;
+    HostTensorData wqkv;
 
     /**
      * @brief Attention 输出投影权重。
@@ -193,7 +264,7 @@ struct TransformerBlockWeights {
      *
      * [hidden, hidden]
      */
-    std::vector<float> wo;
+    HostTensorData wo;
 
     /**
      * @brief SwiGLU gate projection 权重。
@@ -202,7 +273,7 @@ struct TransformerBlockWeights {
      *
      * [hidden, intermediate]
      */
-    std::vector<float> wgate;
+    HostTensorData wgate;
 
     /**
      * @brief SwiGLU up projection 权重。
@@ -211,7 +282,7 @@ struct TransformerBlockWeights {
      *
      * [hidden, intermediate]
      */
-    std::vector<float> wup;
+    HostTensorData wup;
 
     /**
      * @brief MLP down projection 权重。
@@ -220,7 +291,7 @@ struct TransformerBlockWeights {
      *
      * [intermediate, hidden]
      */
-    std::vector<float> wdown;
+    HostTensorData wdown;
 };
 
 /**

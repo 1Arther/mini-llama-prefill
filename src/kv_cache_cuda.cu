@@ -2,16 +2,18 @@
 #include "cuda_utils.cuh"
 
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 
 #include <stdexcept>
 
 namespace {
 
+template <typename TType>
 __global__ void kv_cache_write_kernel(
-    const float* __restrict__ k,
-    const float* __restrict__ v,
-    float* __restrict__ k_cache,
-    float* __restrict__ v_cache,
+    const TType* __restrict__ k,
+    const TType* __restrict__ v,
+    TType* __restrict__ k_cache,
+    TType* __restrict__ v_cache,
     int B,
     int T,
     int KVH,
@@ -70,6 +72,10 @@ void validate_cache_write(
       static_cast<long long>(v_cache.numel()) != cache_numel) {
     throw std::runtime_error("kv_cache_write_prefill_cuda: cache numel mismatch");
   }
+  if (k.dtype() != v.dtype() || k.dtype() != k_cache.dtype() ||
+      k.dtype() != v_cache.dtype()) {
+    throw std::runtime_error("kv_cache_write_prefill_cuda: all dtypes must match");
+  }
 }
 
 }  // namespace
@@ -92,16 +98,17 @@ void kv_cache_write_prefill_cuda(
   constexpr int threads = 256;
   const long long total = static_cast<long long>(B) * num_kv_heads * T * head_dim;
   const int blocks = static_cast<int>((total + threads - 1) / threads);
-  kv_cache_write_kernel<<<blocks, threads>>>(
-      k.data(),
-      v.data(),
-      k_cache.data(),
-      v_cache.data(),
-      B,
-      T,
-      num_kv_heads,
-      head_dim,
-      max_seq_len,
-      position_offset);
+  if (k.dtype() == DType::Float32) {
+    kv_cache_write_kernel<float><<<blocks, threads>>>(
+        k.data(), v.data(), k_cache.data(), v_cache.data(), B, T,
+        num_kv_heads, head_dim, max_seq_len, position_offset);
+  } else {
+    kv_cache_write_kernel<__nv_bfloat16><<<blocks, threads>>>(
+        static_cast<const __nv_bfloat16*>(k.raw_data()),
+        static_cast<const __nv_bfloat16*>(v.raw_data()),
+        static_cast<__nv_bfloat16*>(k_cache.raw_data()),
+        static_cast<__nv_bfloat16*>(v_cache.raw_data()),
+        B, T, num_kv_heads, head_dim, max_seq_len, position_offset);
+  }
   CHECK_CUDA(cudaGetLastError());
 }

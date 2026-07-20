@@ -10,6 +10,7 @@ struct LlamaModelConfig {
   std::string model_name;
   std::string model_type;
   std::string dtype;
+  DType compute_dtype = DType::Float32;
   std::string hidden_act;
 
   int vocab_size = 0;
@@ -54,7 +55,7 @@ TransformerBlockWeights load_llama_model_layer_weights(
     const LlamaModelBundle& bundle,
     int layer_index);
 
-std::vector<float> load_llama_model_tensor(
+HostTensorData load_llama_model_tensor(
     const LlamaModelBundle& bundle,
     const std::string& relative_path,
     const std::vector<int>& expected_shape);

@@ -7,6 +7,9 @@ __pycache__/
 build-a40/
 *.log
 model_artifacts/
+artifacts_full_model_bf16/
+artifacts_full_model_fp32/
+artifacts_full_model_bf16_smoke/
 artifacts_real/
 artifacts_full_model/
 generation_outputs/

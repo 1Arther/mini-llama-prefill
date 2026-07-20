@@ -126,6 +126,9 @@ AddRmsNormResult add_rmsnorm_fused_cuda_forward(
  */
 Tensor gemm_cuda_forward(const Tensor& a, const Tensor& b);
 
+/** @brief BF16/FP32 输入矩阵乘法，但强制输出 FP32；用于 LM Head logits。 */
+Tensor gemm_cuda_forward_fp32_output(const Tensor& a, const Tensor& b);
+
 /**
  * @brief 计算 A[M,K] * B[N,K]^T，用于 tied embedding 的 LM Head。
  */

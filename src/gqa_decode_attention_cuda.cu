@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "cuda_utils.cuh"
+#include "dtype_cuda.cuh"
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -52,11 +53,18 @@ void validate_decode_attention(
   if (static_cast<long long>(out.numel()) != static_cast<long long>(B) * QH * D) {
     throw std::runtime_error("gqa_decode_attention: out numel mismatch");
   }
+  if (q.dtype() != k_cache.dtype() || q.dtype() != v_cache.dtype() ||
+      q.dtype() != out.dtype()) {
+    throw std::runtime_error("gqa_decode_attention: activation/cache/output dtypes must match");
+  }
 }
 
 void validate_workspace(const Tensor& scores, const Tensor& probs, int B, int QH, int max_seq_len) {
   assert_cuda_tensor(scores);
   assert_cuda_tensor(probs);
+  if (scores.dtype() != DType::Float32 || probs.dtype() != DType::Float32) {
+    throw std::runtime_error("gqa_decode_attention: scores/probs must be float32");
+  }
   const long long n = static_cast<long long>(B) * QH * max_seq_len;
   if (static_cast<long long>(scores.numel()) != n || static_cast<long long>(probs.numel()) != n) {
     throw std::runtime_error("gqa_decode_attention: workspace numel mismatch");
@@ -81,9 +89,10 @@ void log_decode_dispatch_split(int split_size, int num_splits) {
   }
 }
 
+template <typename TType>
 __global__ void decode_qk_kernel(
-    const float* __restrict__ q,
-    const float* __restrict__ k_cache,
+    const TType* __restrict__ q,
+    const TType* __restrict__ k_cache,
     float* __restrict__ scores,
     int B,
     int cache_len,
@@ -108,7 +117,7 @@ __global__ void decode_qk_kernel(
   const long long k_base = ((static_cast<long long>(b) * KVH + kvh) * max_seq_len + s) * D;
   float dot = 0.0f;
   for (int d = 0; d < D; ++d) {
-    dot += q[q_base + d] * k_cache[k_base + d];
+    dot += load_as_float(q, q_base + d) * load_as_float(k_cache, k_base + d);
   }
   scores[(static_cast<long long>(b) * QH + qh) * max_seq_len + s] = dot * scale;
 }
@@ -163,10 +172,11 @@ __global__ void decode_softmax_kernel(
   }
 }
 
+template <typename TType>
 __global__ void decode_pv_kernel(
     const float* __restrict__ probs,
-    const float* __restrict__ v_cache,
-    float* __restrict__ out,
+    const TType* __restrict__ v_cache,
+    TType* __restrict__ out,
     int B,
     int cache_len,
     int max_seq_len,
@@ -189,16 +199,17 @@ __global__ void decode_pv_kernel(
   float acc = 0.0f;
   for (int s = 0; s < cache_len; ++s) {
     const long long v_idx = ((static_cast<long long>(b) * KVH + kvh) * max_seq_len + s) * D + d;
-    acc += probs[prob_base + s] * v_cache[v_idx];
+    acc += probs[prob_base + s] * load_as_float(v_cache, v_idx);
   }
-  out[idx] = acc;
+  store_from_float(out, idx, acc);
 }
 
+template <typename TType>
 __global__ void decode_fused_subgroup_kernel(
-    const float* __restrict__ q,
-    const float* __restrict__ k_cache,
-    const float* __restrict__ v_cache,
-    float* __restrict__ out,
+    const TType* __restrict__ q,
+    const TType* __restrict__ k_cache,
+    const TType* __restrict__ v_cache,
+    TType* __restrict__ out,
     int B,
     int cache_len,
     int max_seq_len,
@@ -238,7 +249,7 @@ __global__ void decode_fused_subgroup_kernel(
     if (tile_token < kFusedBlockN && s < cache_len) {
       const long long k_base = ((static_cast<long long>(b) * KVH + kvh) * max_seq_len + s) * D;
       for (int d = token_lane; d < D; d += kLanesPerToken) {
-        partial += q[q_base + d] * k_cache[k_base + d];
+        partial += load_as_float(q, q_base + d) * load_as_float(k_cache, k_base + d);
       }
     }
     for (int offset = 2; offset > 0; offset >>= 1) {
@@ -279,7 +290,7 @@ __global__ void decode_fused_subgroup_kernel(
         const int key = tile_start + j;
         if (key < cache_len) {
           const long long v_idx = ((static_cast<long long>(b) * KVH + kvh) * max_seq_len + key) * D + tid;
-          next += prob_smem[j] * v_cache[v_idx];
+          next += prob_smem[j] * load_as_float(v_cache, v_idx);
         }
       }
       acc = next;
@@ -291,16 +302,18 @@ __global__ void decode_fused_subgroup_kernel(
 
   if (tid < D) {
     const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
-    out[(static_cast<long long>(b) * QH + qh) * D + tid] = acc * inv_l;
+    store_from_float(
+        out, (static_cast<long long>(b) * QH + qh) * D + tid, acc * inv_l);
   }
 }
 
 
 
+template <typename TType>
 __global__ void decode_split_kv_partial_kernel(
-    const float* __restrict__ q,
-    const float* __restrict__ k_cache,
-    const float* __restrict__ v_cache,
+    const TType* __restrict__ q,
+    const TType* __restrict__ k_cache,
+    const TType* __restrict__ v_cache,
     float* __restrict__ partial_max,
     float* __restrict__ partial_sum,
     float* __restrict__ partial_acc,
@@ -348,7 +361,7 @@ __global__ void decode_split_kv_partial_kernel(
     if (tile_token < kFusedBlockN && s < split_end) {
       const long long k_base = ((static_cast<long long>(b) * KVH + kvh) * max_seq_len + s) * D;
       for (int d = token_lane; d < D; d += kLanesPerToken) {
-        partial += q[q_base + d] * k_cache[k_base + d];
+        partial += load_as_float(q, q_base + d) * load_as_float(k_cache, k_base + d);
       }
     }
     for (int offset = 2; offset > 0; offset >>= 1) {
@@ -389,7 +402,7 @@ __global__ void decode_split_kv_partial_kernel(
         const int key = tile_start + j;
         if (key < split_end) {
           const long long v_idx = ((static_cast<long long>(b) * KVH + kvh) * max_seq_len + key) * D + tid;
-          next += prob_smem[j] * v_cache[v_idx];
+          next += prob_smem[j] * load_as_float(v_cache, v_idx);
         }
       }
       acc = next;
@@ -406,11 +419,12 @@ __global__ void decode_split_kv_partial_kernel(
   }
 }
 
+template <typename TType>
 __global__ void decode_split_kv_merge_kernel(
     const float* __restrict__ partial_max,
     const float* __restrict__ partial_sum,
     const float* __restrict__ partial_acc,
-    float* __restrict__ out,
+    TType* __restrict__ out,
     int B,
     int QH,
     int D,
@@ -470,7 +484,7 @@ __global__ void decode_split_kv_merge_kernel(
       acc += weight * partial_acc[acc_idx];
     }
     const float inv_sum = global_sum_smem > 0.0f ? 1.0f / global_sum_smem : 0.0f;
-    out[static_cast<long long>(row) * D + tid] = acc * inv_sum;
+    store_from_float(out, static_cast<long long>(row) * D + tid, acc * inv_sum);
   }
 }
 
@@ -486,6 +500,10 @@ void validate_split_workspace(
   assert_cuda_tensor(partial_max);
   assert_cuda_tensor(partial_sum);
   assert_cuda_tensor(partial_acc);
+  if (partial_max.dtype() != DType::Float32 || partial_sum.dtype() != DType::Float32 ||
+      partial_acc.dtype() != DType::Float32) {
+    throw std::runtime_error("split-kv decode attention workspace must be float32");
+  }
   const long long rows = static_cast<long long>(B) * QH;
   if (partial_max.numel() == 0 || partial_sum.numel() == 0 || partial_acc.numel() == 0) {
     throw std::runtime_error("split-kv decode attention: empty workspace");
@@ -566,9 +584,16 @@ void gqa_decode_attention_three_stage_cuda_forward_out(
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
   const long long score_total = static_cast<long long>(B) * num_q_heads * cache_len;
-  decode_qk_kernel<<<static_cast<int>((score_total + 255) / 256), 256>>>(
-      q.data(), k_cache.data(), scores.data(), B, cache_len, max_seq_len,
-      num_q_heads, num_kv_heads, head_dim, scale);
+  if (q.dtype() == DType::Float32) {
+    decode_qk_kernel<float><<<static_cast<int>((score_total + 255) / 256), 256>>>(
+        q.data(), k_cache.data(), scores.data(), B, cache_len, max_seq_len,
+        num_q_heads, num_kv_heads, head_dim, scale);
+  } else {
+    decode_qk_kernel<__nv_bfloat16><<<static_cast<int>((score_total + 255) / 256), 256>>>(
+        static_cast<const __nv_bfloat16*>(q.raw_data()),
+        static_cast<const __nv_bfloat16*>(k_cache.raw_data()), scores.data(),
+        B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim, scale);
+  }
   CHECK_CUDA(cudaGetLastError());
 
   decode_softmax_kernel<<<B * num_q_heads, kSoftmaxThreads>>>(
@@ -576,9 +601,16 @@ void gqa_decode_attention_three_stage_cuda_forward_out(
   CHECK_CUDA(cudaGetLastError());
 
   const long long out_total = static_cast<long long>(B) * num_q_heads * head_dim;
-  decode_pv_kernel<<<static_cast<int>((out_total + 255) / 256), 256>>>(
-      probs.data(), v_cache.data(), out.data(), B, cache_len, max_seq_len,
-      num_q_heads, num_kv_heads, head_dim);
+  if (q.dtype() == DType::Float32) {
+    decode_pv_kernel<float><<<static_cast<int>((out_total + 255) / 256), 256>>>(
+        probs.data(), v_cache.data(), out.data(), B, cache_len, max_seq_len,
+        num_q_heads, num_kv_heads, head_dim);
+  } else {
+    decode_pv_kernel<__nv_bfloat16><<<static_cast<int>((out_total + 255) / 256), 256>>>(
+        probs.data(), static_cast<const __nv_bfloat16*>(v_cache.raw_data()),
+        static_cast<__nv_bfloat16*>(out.raw_data()), B, cache_len, max_seq_len,
+        num_q_heads, num_kv_heads, head_dim);
+  }
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -598,9 +630,18 @@ void gqa_decode_attention_fused_subgroup_cuda_forward_out(
     throw std::runtime_error("fused subgroup decode attention supports D=64 or D=128");
   }
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  decode_fused_subgroup_kernel<<<B * num_q_heads, kFusedThreads>>>(
-      q.data(), k_cache.data(), v_cache.data(), out.data(), B, cache_len,
-      max_seq_len, num_q_heads, num_kv_heads, head_dim, scale);
+  if (q.dtype() == DType::Float32) {
+    decode_fused_subgroup_kernel<float><<<B * num_q_heads, kFusedThreads>>>(
+        q.data(), k_cache.data(), v_cache.data(), out.data(), B, cache_len,
+        max_seq_len, num_q_heads, num_kv_heads, head_dim, scale);
+  } else {
+    decode_fused_subgroup_kernel<__nv_bfloat16><<<B * num_q_heads, kFusedThreads>>>(
+        static_cast<const __nv_bfloat16*>(q.raw_data()),
+        static_cast<const __nv_bfloat16*>(k_cache.raw_data()),
+        static_cast<const __nv_bfloat16*>(v_cache.raw_data()),
+        static_cast<__nv_bfloat16*>(out.raw_data()), B, cache_len, max_seq_len,
+        num_q_heads, num_kv_heads, head_dim, scale);
+  }
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -635,16 +676,33 @@ void gqa_decode_attention_split_kv_cuda_forward_out(
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   dim3 partial_grid(num_splits, num_q_heads, B);
-  decode_split_kv_partial_kernel<<<partial_grid, kFusedThreads>>>(
-      q.data(), k_cache.data(), v_cache.data(),
-      partial_max.data(), partial_sum.data(), partial_acc.data(),
-      B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim,
-      split_size, max_num_splits, scale);
+  if (q.dtype() == DType::Float32) {
+    decode_split_kv_partial_kernel<float><<<partial_grid, kFusedThreads>>>(
+        q.data(), k_cache.data(), v_cache.data(),
+        partial_max.data(), partial_sum.data(), partial_acc.data(),
+        B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim,
+        split_size, max_num_splits, scale);
+  } else {
+    decode_split_kv_partial_kernel<__nv_bfloat16><<<partial_grid, kFusedThreads>>>(
+        static_cast<const __nv_bfloat16*>(q.raw_data()),
+        static_cast<const __nv_bfloat16*>(k_cache.raw_data()),
+        static_cast<const __nv_bfloat16*>(v_cache.raw_data()),
+        partial_max.data(), partial_sum.data(), partial_acc.data(),
+        B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim,
+        split_size, max_num_splits, scale);
+  }
   CHECK_CUDA(cudaGetLastError());
 
-  decode_split_kv_merge_kernel<<<B * num_q_heads, kFusedThreads>>>(
-      partial_max.data(), partial_sum.data(), partial_acc.data(), out.data(),
-      B, num_q_heads, head_dim, num_splits, max_num_splits);
+  if (q.dtype() == DType::Float32) {
+    decode_split_kv_merge_kernel<float><<<B * num_q_heads, kFusedThreads>>>(
+        partial_max.data(), partial_sum.data(), partial_acc.data(), out.data(),
+        B, num_q_heads, head_dim, num_splits, max_num_splits);
+  } else {
+    decode_split_kv_merge_kernel<__nv_bfloat16><<<B * num_q_heads, kFusedThreads>>>(
+        partial_max.data(), partial_sum.data(), partial_acc.data(),
+        static_cast<__nv_bfloat16*>(out.raw_data()), B, num_q_heads, head_dim,
+        num_splits, max_num_splits);
+  }
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -697,7 +755,7 @@ Tensor gqa_decode_attention_cuda_forward(
     int num_q_heads,
     int num_kv_heads,
     int head_dim) {
-  Tensor out({B, num_q_heads * head_dim}, DeviceType::CUDA);
+  Tensor out({B, num_q_heads * head_dim}, DeviceType::CUDA, q.dtype());
   gqa_decode_attention_dispatch_cuda_forward_out(
       q, k_cache, v_cache, workspace, out,
       B, cache_len, max_seq_len, num_q_heads, num_kv_heads, head_dim);

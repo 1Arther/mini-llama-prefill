@@ -19,7 +19,8 @@ public:
         int max_seq_len,
         int head_dim,
         int min_split_size,
-        DeviceType device);
+        DeviceType device,
+        DType activation_dtype = DType::Float32);
 
     DecodeAttentionWorkspace(const DecodeAttentionWorkspace&) = delete;
     DecodeAttentionWorkspace& operator=(const DecodeAttentionWorkspace&) = delete;
@@ -45,6 +46,7 @@ public:
     int head_dim() const;
     int max_num_splits() const;
     int min_split_size() const;
+    DType activation_dtype() const;
 
 private:
     Tensor scores_;
@@ -59,6 +61,7 @@ private:
     int head_dim_ = 0;
     int max_num_splits_ = 0;
     int min_split_size_ = 0;
+    DType activation_dtype_ = DType::Float32;
 };
 
 /**

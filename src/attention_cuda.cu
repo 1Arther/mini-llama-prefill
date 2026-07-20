@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "cuda_utils.cuh"
+#include "dtype_cuda.cuh"
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -23,11 +24,12 @@ namespace {
  * 注意：fallback 会在 shared memory 中保存整行 score/probability，
  * 因此不是 FlashAttention-style 实现。
  */
+template <typename TType>
 __global__ void attention_naive_fallback_kernel(
-    const float* q,
-    const float* k,
-    const float* v,
-    float* out,
+    const TType* q,
+    const TType* k,
+    const TType* v,
+    TType* out,
     int B,
     int T,
     int QH,
@@ -58,7 +60,7 @@ __global__ void attention_naive_fallback_kernel(
       float dot = 0.0f;
 
       for (int d = 0; d < D; ++d) {
-        dot += q[q_base + d] * k[k_base + d];
+        dot += load_as_float(q, q_base + d) * load_as_float(k, k_base + d);
       }
 
       score = dot * scale;
@@ -114,10 +116,10 @@ __global__ void attention_naive_fallback_kernel(
     for (int key = 0; key <= qpos; ++key) {
       const float prob = probs[key] * inv_sum;
       const int v_idx = ((b * KVH + kvh) * T + key) * D + d;
-      acc += prob * v[v_idx];
+      acc += prob * load_as_float(v, v_idx);
     }
 
-    out[(b * T + qpos) * (QH * D) + qh * D + d] = acc;
+    store_from_float(out, (b * T + qpos) * (QH * D) + qh * D + d, acc);
   }
 }
 
@@ -146,12 +148,12 @@ __global__ void attention_naive_fallback_kernel(
  * shared memory；否则走 scalar load。两条路径共享同一套 online
  * softmax 数学逻辑。
  */
-template<int BLOCK_M, int BLOCK_N, int MAX_D, bool USE_FLOAT4>
+template<typename TType, int BLOCK_M, int BLOCK_N, int MAX_D, bool USE_FLOAT4>
 __global__ void attention_tiled_online_kernel(
-    const float* __restrict__ q,
-    const float* __restrict__ k,
-    const float* __restrict__ v,
-    float* __restrict__ out,
+    const TType* __restrict__ q,
+    const TType* __restrict__ k,
+    const TType* __restrict__ v,
+    TType* __restrict__ out,
     int B,
     int T,
     int QH,
@@ -177,9 +179,9 @@ __global__ void attention_tiled_online_kernel(
     q_end = T - 1;
   }
 
-  const float* q_base = q + (b * QH + qh) * T * D;
-  const float* k_base = k + (b * KVH + kvh) * T * D;
-  const float* v_base = v + (b * KVH + kvh) * T * D;
+  const TType* q_base = q + (b * QH + qh) * T * D;
+  const TType* k_base = k + (b * KVH + kvh) * T * D;
+  const TType* v_base = v + (b * KVH + kvh) * T * D;
 
   __shared__ float q_smem[BLOCK_M][SMEM_D];
   __shared__ float k_smem[BLOCK_N][SMEM_D];
@@ -229,7 +231,7 @@ __global__ void attention_tiled_online_kernel(
       const int d = idx % D;
       const int qpos = q_start + qi;
 
-      q_smem[qi][d] = qpos < T ? q_base[qpos * D + d] : 0.0f;
+      q_smem[qi][d] = qpos < T ? load_as_float(q_base, qpos * D + d) : 0.0f;
     }
   }
 
@@ -285,8 +287,8 @@ __global__ void attention_tiled_online_kernel(
         const int key = k_start + kj;
 
         if (key < T) {
-          k_smem[kj][d] = k_base[key * D + d];
-          v_smem[kj][d] = v_base[key * D + d];
+          k_smem[kj][d] = load_as_float(k_base, key * D + d);
+          v_smem[kj][d] = load_as_float(v_base, key * D + d);
         } else {
           k_smem[kj][d] = 0.0f;
           v_smem[kj][d] = 0.0f;
@@ -423,7 +425,8 @@ __global__ void attention_tiled_online_kernel(
         const float denom = l_smem[qi];
         const float value = denom > 0.0f ? acc_reg[item] / denom : 0.0f;
 
-        out[(b * T + qpos) * (QH * D) + qh * D + d] = value;
+        store_from_float(
+            out, (b * T + qpos) * (QH * D) + qh * D + d, value);
       }
     }
   }
@@ -819,16 +822,16 @@ void launch_naive_fallback(
   const int threads = 256;
   const size_t smem = (threads + T) * sizeof(float);
 
-  attention_naive_fallback_kernel<<<grid, threads, smem>>>(
-      q.data(),
-      k.data(),
-      v.data(),
-      out.data(),
-      B,
-      T,
-      QH,
-      KVH,
-      D);
+  if (q.dtype() == DType::Float32) {
+    attention_naive_fallback_kernel<float><<<grid, threads, smem>>>(
+        q.data(), k.data(), v.data(), out.data(), B, T, QH, KVH, D);
+  } else {
+    attention_naive_fallback_kernel<__nv_bfloat16><<<grid, threads, smem>>>(
+        static_cast<const __nv_bfloat16*>(q.raw_data()),
+        static_cast<const __nv_bfloat16*>(k.raw_data()),
+        static_cast<const __nv_bfloat16*>(v.raw_data()),
+        static_cast<__nv_bfloat16*>(out.raw_data()), B, T, QH, KVH, D);
+  }
 }
 
 
@@ -883,18 +886,19 @@ void launch_tiled_online(
   dim3 grid((T + BLOCK_M - 1) / BLOCK_M, QH, B);
   dim3 block(128);
 
-  attention_tiled_online_kernel<BLOCK_M, BLOCK_N, MAX_D, USE_FLOAT4>
-      <<<grid, block>>>(
-          q.data(),
-          k.data(),
-          v.data(),
-          out.data(),
-          B,
-          T,
-          QH,
-      KVH,
-          D,
-          scale);
+  if (q.dtype() == DType::Float32) {
+    attention_tiled_online_kernel<float, BLOCK_M, BLOCK_N, MAX_D, USE_FLOAT4>
+        <<<grid, block>>>(q.data(), k.data(), v.data(), out.data(),
+                         B, T, QH, KVH, D, scale);
+  } else {
+    attention_tiled_online_kernel<__nv_bfloat16, BLOCK_M, BLOCK_N, MAX_D, false>
+        <<<grid, block>>>(
+            static_cast<const __nv_bfloat16*>(q.raw_data()),
+            static_cast<const __nv_bfloat16*>(k.raw_data()),
+            static_cast<const __nv_bfloat16*>(v.raw_data()),
+            static_cast<__nv_bfloat16*>(out.raw_data()),
+            B, T, QH, KVH, D, scale);
+  }
 }
 
 void dispatch_tiled_online_attention(
@@ -908,7 +912,7 @@ void dispatch_tiled_online_attention(
     int KVH,
     int D) {
 
-  const bool use_float4 =
+  const bool use_float4 = q.dtype() == DType::Float32 &&
       (D % 4 == 0) &&
       is_aligned_16(q.data()) &&
       is_aligned_16(k.data()) &&
@@ -925,6 +929,11 @@ void dispatch_tiled_online_attention(
    * - 未验证或 D>64 的 shape 回退到 naive fallback，保证正确性优先。
    */
   if (D == 128) {
+    if (q.dtype() == DType::BFloat16) {
+      log_attention_dispatch("bf16_tiled_bm4_d128_scalar");
+      launch_tiled_online<4, 128, false>(q, k, v, out, B, T, QH, KVH, D);
+      return;
+    }
     if (T >= 128 || QH >= 8) {
       log_attention_dispatch("warp_tiled_d128");
       launch_warp_tiled_d128_candidate(q, k, v, out, B, T, QH,
@@ -1018,6 +1027,9 @@ void validate_attention_out(
   assert_cuda_tensor(k);
   assert_cuda_tensor(v);
   assert_cuda_tensor(out);
+  if (q.dtype() != k.dtype() || q.dtype() != v.dtype() || q.dtype() != out.dtype()) {
+    throw std::runtime_error("attention Q/K/V/output dtypes must match");
+  }
 }
 
 void launch_checked_d64_tiled(
@@ -1035,7 +1047,7 @@ void launch_checked_d64_tiled(
     throw std::runtime_error("tiled BM4/BM8/BM16 wrappers require head_dim <= 64");
   }
 
-  const bool use_float4 =
+  const bool use_float4 = q.dtype() == DType::Float32 &&
       (D % 4 == 0) &&
       is_aligned_16(q.data()) &&
       is_aligned_16(k.data()) &&
@@ -1202,7 +1214,7 @@ Tensor causal_attention_naive_cuda_forward(
     int num_q_heads,
     int num_kv_heads,
     int head_dim) {
-  Tensor out({B * T, num_q_heads * head_dim}, DeviceType::CUDA);
+  Tensor out({B * T, num_q_heads * head_dim}, DeviceType::CUDA, q.dtype());
   causal_attention_dispatch_cuda_forward_out(
       q,
       k,

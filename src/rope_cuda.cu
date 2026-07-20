@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "cuda_utils.cuh"
+#include "dtype_cuda.cuh"
 
 #include <cuda_runtime.h>
 
@@ -125,9 +126,10 @@ __global__ void rope_qk_fused_float2_kernel(
  * fallback 仍然是 fused Q/K，仍然读取同一份 cache，
  * 只是不用向量化 load/store。
  */
+template <typename TType>
 __global__ void rope_qk_fused_scalar_kernel(
-    float* q,
-    float* k,
+    TType* q,
+    TType* k,
     const float* cos_cache,
     const float* sin_cache,
     int B,
@@ -165,13 +167,13 @@ __global__ void rope_qk_fused_scalar_kernel(
   const int base =
       ((b * heads + h) * T + t) * head_dim + 2 * pair;
 
-  float* tensor = is_q ? q : k;
+  TType* tensor = is_q ? q : k;
 
-  const float x0 = tensor[base];
-  const float x1 = tensor[base + 1];
+  const float x0 = load_as_float(tensor, base);
+  const float x1 = load_as_float(tensor, base + 1);
 
-  tensor[base] = x0 * c - x1 * s;
-  tensor[base + 1] = x0 * s + x1 * c;
+  store_from_float(tensor, base, x0 * c - x1 * s);
+  store_from_float(tensor, base + 1, x0 * s + x1 * c);
 }
 
 
@@ -188,9 +190,10 @@ __global__ void rope_qk_fused_scalar_kernel(
  * 因此这里不能复用 adjacent-pair 的 float2 地址假设。
  * 每个线程处理一个 half-split pair，并且同一个 kernel fused 处理 Q/K。
  */
+template <typename TType>
 __global__ void rope_qk_llama_half_split_kernel(
-    float* q,
-    float* k,
+    TType* q,
+    TType* k,
     const float* cos_cache,
     const float* sin_cache,
     int B,
@@ -225,17 +228,17 @@ __global__ void rope_qk_llama_half_split_kernel(
   const float c = cos_cache[cache_idx];
   const float s = sin_cache[cache_idx];
 
-  float* tensor = is_q ? q : k;
+  TType* tensor = is_q ? q : k;
   const int base = ((b * heads + h) * T + t) * head_dim;
 
   const int first_idx = base + pair;
   const int second_idx = base + pair + rotary_pairs;
 
-  const float first = tensor[first_idx];
-  const float second = tensor[second_idx];
+  const float first = load_as_float(tensor, first_idx);
+  const float second = load_as_float(tensor, second_idx);
 
-  tensor[first_idx] = first * c - second * s;
-  tensor[second_idx] = second * c + first * s;
+  store_from_float(tensor, first_idx, first * c - second * s);
+  store_from_float(tensor, second_idx, second * c + first * s);
 }
 
 bool is_aligned_for_float2(const float* ptr) {
@@ -274,6 +277,13 @@ void rope_qk_cuda_inplace(
   assert_cuda_tensor(k);
   assert_cuda_tensor(cos_cache);
   assert_cuda_tensor(sin_cache);
+
+  if (q.dtype() != k.dtype()) {
+    throw std::runtime_error("RoPE Q/K dtypes must match");
+  }
+  if (cos_cache.dtype() != DType::Float32 || sin_cache.dtype() != DType::Float32) {
+    throw std::runtime_error("RoPE cos/sin cache must remain float32");
+  }
 
   if (head_dim % 2 != 0 || rotary_dim % 2 != 0) {
     throw std::runtime_error(
@@ -333,25 +343,23 @@ void rope_qk_cuda_inplace(
    * 不满足 8 字节对齐时可以自动切到 scalar fallback。
    */
   if (rope_style == RopeStyle::LlamaHalfSplit) {
-    rope_qk_llama_half_split_kernel<<<blocks, threads>>>(
-        q.data(),
-        k.data(),
-        cos_cache.data(),
-        sin_cache.data(),
-        B,
-        T,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        rotary_pairs,
-        position_offset,
-        total_q,
-        total_work);
+    if (q.dtype() == DType::Float32) {
+      rope_qk_llama_half_split_kernel<float><<<blocks, threads>>>(
+          q.data(), k.data(), cos_cache.data(), sin_cache.data(), B, T,
+          num_q_heads, num_kv_heads, head_dim, rotary_pairs, position_offset,
+          total_q, total_work);
+    } else {
+      rope_qk_llama_half_split_kernel<__nv_bfloat16><<<blocks, threads>>>(
+          static_cast<__nv_bfloat16*>(q.raw_data()),
+          static_cast<__nv_bfloat16*>(k.raw_data()),
+          cos_cache.data(), sin_cache.data(), B, T, num_q_heads, num_kv_heads,
+          head_dim, rotary_pairs, position_offset, total_q, total_work);
+    }
     CHECK_CUDA(cudaGetLastError());
     return;
   }
 
-  const bool use_float2 =
+  const bool use_float2 = q.dtype() == DType::Float32 &&
       is_aligned_for_float2(q.data()) &&
       is_aligned_for_float2(k.data());
 
@@ -371,20 +379,18 @@ void rope_qk_cuda_inplace(
         total_q,
         total_work);
   } else {
-    rope_qk_fused_scalar_kernel<<<blocks, threads>>>(
-        q.data(),
-        k.data(),
-        cos_cache.data(),
-        sin_cache.data(),
-        B,
-        T,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        rotary_pairs,
-        position_offset,
-        total_q,
-        total_work);
+    if (q.dtype() == DType::Float32) {
+      rope_qk_fused_scalar_kernel<float><<<blocks, threads>>>(
+          q.data(), k.data(), cos_cache.data(), sin_cache.data(), B, T,
+          num_q_heads, num_kv_heads, head_dim, rotary_pairs, position_offset,
+          total_q, total_work);
+    } else {
+      rope_qk_fused_scalar_kernel<__nv_bfloat16><<<blocks, threads>>>(
+          static_cast<__nv_bfloat16*>(q.raw_data()),
+          static_cast<__nv_bfloat16*>(k.raw_data()),
+          cos_cache.data(), sin_cache.data(), B, T, num_q_heads, num_kv_heads,
+          head_dim, rotary_pairs, position_offset, total_q, total_work);
+    }
   }
 
   CHECK_CUDA(cudaGetLastError());

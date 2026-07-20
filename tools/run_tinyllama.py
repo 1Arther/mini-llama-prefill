@@ -27,6 +27,7 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--bundle", required=True)
     parser.add_argument("--binary", required=True)
+    parser.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32")
     parser.add_argument("--prompt")
     parser.add_argument("--prompt-file")
     parser.add_argument("--max-new-tokens", type=int, default=16)
@@ -76,6 +77,7 @@ def main() -> None:
         "--max-new-tokens", str(args.max_new_tokens),
         "--max-seq-len", str(args.max_seq_len),
         "--output", str(output),
+        "--dtype", args.dtype,
     ]
     if args.dump_checkpoints:
         command.append("--dump-checkpoints")

@@ -22,7 +22,8 @@ public:
         int num_kv_heads,
         int max_seq_len,
         int head_dim,
-        DeviceType device);
+        DeviceType device,
+        DType dtype = DType::Float32);
 
     KVCache(const KVCache&) = delete;
     KVCache& operator=(const KVCache&) = delete;

@@ -47,15 +47,15 @@ private:
 };
 
 HostTensorCheckpoint capture_tensor_local(const Tensor& tensor) {
-  return HostTensorCheckpoint{tensor.shape(), tensor.to_host()};
+  return HostTensorCheckpoint{tensor.shape(), tensor.dtype(), tensor.to_host_bytes()};
 }
 
-void write_f32(const fs::path& path, const HostTensorCheckpoint& tensor) {
+void write_checkpoint(const fs::path& path, const HostTensorCheckpoint& tensor) {
   fs::create_directories(path.parent_path());
   std::ofstream output(path, std::ios::binary);
   if (!output) throw std::runtime_error("failed to write checkpoint: " + path.string());
-  output.write(reinterpret_cast<const char*>(tensor.values.data()),
-               static_cast<std::streamsize>(tensor.values.size() * sizeof(float)));
+  output.write(reinterpret_cast<const char*>(tensor.bytes.data()),
+               static_cast<std::streamsize>(tensor.bytes.size()));
 }
 
 std::string layer_file(int layer) {
@@ -66,22 +66,44 @@ std::string layer_file(int layer) {
 
 void dump_step(const fs::path& root, const FullModelCheckpoints& checkpoints) {
   fs::create_directories(root);
-  write_f32(root / "embedding.bin", checkpoints.embedding);
+  std::vector<std::pair<std::string, const HostTensorCheckpoint*>> tensors;
+  tensors.emplace_back("embedding.bin", &checkpoints.embedding);
   for (const auto& item : checkpoints.layer_outputs) {
-    write_f32(root / layer_file(item.first), item.second);
+    tensors.emplace_back(layer_file(item.first), &item.second);
   }
-  write_f32(root / "final_norm.bin", checkpoints.final_norm);
-  write_f32(root / "logits.bin", checkpoints.logits);
+  tensors.emplace_back("final_norm.bin", &checkpoints.final_norm);
+  tensors.emplace_back("logits.bin", &checkpoints.logits);
   for (const auto& item : checkpoints.key_cache) {
     char name[64];
     std::snprintf(name, sizeof(name), "cache_k_layer_%03d.bin", item.first);
-    write_f32(root / name, item.second);
+    tensors.emplace_back(name, &item.second);
   }
   for (const auto& item : checkpoints.value_cache) {
     char name[64];
     std::snprintf(name, sizeof(name), "cache_v_layer_%03d.bin", item.first);
-    write_f32(root / name, item.second);
+    tensors.emplace_back(name, &item.second);
   }
+
+  for (const auto& item : tensors) {
+    write_checkpoint(root / item.first, *item.second);
+  }
+
+  std::ofstream manifest(root / "manifest.json");
+  manifest << "{\n  \"tensors\": [\n";
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    const auto& name = tensors[i].first;
+    const auto& tensor = *tensors[i].second;
+    manifest << "    {\"path\": \"" << name << "\", \"dtype\": \""
+             << dtype_name(tensor.dtype) << "\", \"shape\": [";
+    for (size_t d = 0; d < tensor.shape.size(); ++d) {
+      if (d) manifest << ',';
+      manifest << tensor.shape[d];
+    }
+    manifest << "], \"numel\": " << tensor.numel()
+             << ", \"bytes\": " << tensor.bytes.size() << "}"
+             << (i + 1 == tensors.size() ? "\n" : ",\n");
+  }
+  manifest << "  ]\n}\n";
   std::ofstream token(root / "next_token.txt");
   token << checkpoints.next_token << '\n';
 }
@@ -100,8 +122,10 @@ LlamaForCausalLM::LlamaForCausalLM(LlamaModel model)
 
 LlamaForCausalLM LlamaForCausalLM::load(
     const std::string& model_dir,
-    int max_seq_len) {
-  return LlamaForCausalLM(LlamaModel::load_from_bundle(model_dir, max_seq_len));
+    int max_seq_len,
+    DType runtime_dtype) {
+  return LlamaForCausalLM(
+      LlamaModel::load_from_bundle(model_dir, max_seq_len, runtime_dtype));
 }
 
 GenerationResult LlamaForCausalLM::generate(
@@ -126,7 +150,7 @@ GenerationResult LlamaForCausalLM::generate(
   {
     LlamaKVCache warmup_cache(
         cfg.num_layers, 1, cfg.num_kv_heads, model_.runtime_max_seq_len(),
-        cfg.head_dim, DeviceType::CUDA);
+        cfg.head_dim, DeviceType::CUDA, cfg.compute_dtype);
     Tensor warm_hidden = model_.forward_prefill(prompt_ids, warmup_cache, nullptr);
     Tensor warm_logits = model_.compute_last_token_logits(warm_hidden);
     const int32_t warm_token = argmax_cuda(warm_logits);
@@ -138,8 +162,9 @@ GenerationResult LlamaForCausalLM::generate(
 
   LlamaKVCache cache(
       cfg.num_layers, 1, cfg.num_kv_heads, model_.runtime_max_seq_len(),
-      cfg.head_dim, DeviceType::CUDA);
+      cfg.head_dim, DeviceType::CUDA, cfg.compute_dtype);
   const size_t allocations_before_inference = cuda_tensor_system_allocation_count();
+  const size_t frees_before_inference = cuda_tensor_system_free_count();
 
   FullModelCheckpoints prefill_checkpoints;
   timer.start();
@@ -158,8 +183,11 @@ GenerationResult LlamaForCausalLM::generate(
   }
   if (first_token == cfg.eos_token_id) {
     result.stopped_on_eos = true;
+    result.final_cache_length = cache.length();
     result.cuda_mallocs_during_inference =
         cuda_tensor_system_allocation_count() - allocations_before_inference;
+    result.cuda_frees_during_inference =
+        cuda_tensor_system_free_count() - frees_before_inference;
     return result;
   }
 
@@ -192,6 +220,9 @@ GenerationResult LlamaForCausalLM::generate(
   }
   result.cuda_mallocs_during_inference =
       cuda_tensor_system_allocation_count() - allocations_before_inference;
+  result.cuda_frees_during_inference =
+      cuda_tensor_system_free_count() - frees_before_inference;
+  result.final_cache_length = cache.length();
   return result;
 }
 
