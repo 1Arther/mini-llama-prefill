@@ -151,13 +151,13 @@ std::string layer_name(int index) {
 
 }  // namespace
 
-std::vector<float> load_llama_model_tensor(
+HostTensorData load_llama_model_tensor(
     const LlamaModelBundle& bundle,
     const std::string& relative_path,
     const std::vector<int>& expected_shape) {
   const fs::path path = fs::path(bundle.root) / relative_path;
   const size_t numel = checked_numel(expected_shape);
-  const uintmax_t expected_bytes = numel * sizeof(float);
+  const uintmax_t expected_bytes = numel * dtype_size(bundle.config.compute_dtype);
 
   std::error_code ec;
   const uintmax_t actual_bytes = fs::file_size(path, ec);
@@ -170,8 +170,17 @@ std::vector<float> load_llama_model_tensor(
   }
 
   std::ifstream input(path, std::ios::binary);
-  std::vector<float> values(numel);
-  input.read(reinterpret_cast<char*>(values.data()),
+  HostTensorData values;
+  values.dtype = bundle.config.compute_dtype;
+  if (values.dtype == DType::Float32) {
+    values.float_values.resize(numel);
+  } else {
+    values.bytes.resize(static_cast<size_t>(expected_bytes));
+  }
+  void* destination = values.dtype == DType::Float32
+      ? static_cast<void*>(values.float_values.data())
+      : static_cast<void*>(values.bytes.data());
+  input.read(reinterpret_cast<char*>(destination),
              static_cast<std::streamsize>(expected_bytes));
   if (!input) {
     throw std::runtime_error("failed to read model tensor: " + path.string());
@@ -183,7 +192,7 @@ LlamaModelBundle load_llama_model_bundle(const std::string& model_dir) {
   const fs::path root = fs::absolute(model_dir);
   const auto values = read_cfg(root / "manifest.cfg");
   const std::set<std::string> known = {
-      "model_name", "model_type", "dtype", "vocab_size", "hidden_size",
+      "model_name", "model_type", "dtype", "element_size", "vocab_size", "hidden_size",
       "intermediate_size", "num_layers", "q_heads", "kv_heads", "head_dim",
       "group_size", "max_position_embeddings", "rms_eps", "rope_theta",
       "rotary_dim", "rope_style", "hidden_act", "tie_word_embeddings",
@@ -201,6 +210,7 @@ LlamaModelBundle load_llama_model_bundle(const std::string& model_dir) {
   cfg.model_name = required(values, "model_name");
   cfg.model_type = required(values, "model_type");
   cfg.dtype = required(values, "dtype");
+  cfg.compute_dtype = parse_dtype(cfg.dtype);
   cfg.hidden_act = required(values, "hidden_act");
   cfg.vocab_size = parse_int(values, "vocab_size");
   cfg.hidden_size = parse_int(values, "hidden_size");
@@ -224,7 +234,12 @@ LlamaModelBundle load_llama_model_bundle(const std::string& model_dir) {
   cfg.mlp_bias = parse_bool(values, "mlp_bias");
 
   if (cfg.model_type != "llama") throw std::runtime_error("only model_type=llama is supported");
-  if (cfg.dtype != "float32") throw std::runtime_error("only dtype=float32 is supported");
+  const int manifest_element_size = values.count("element_size")
+      ? parse_int(values, "element_size")
+      : 4;  // v10 FP32 manifest 没有该字段。
+  if (manifest_element_size != static_cast<int>(dtype_size(cfg.compute_dtype))) {
+    throw std::runtime_error("manifest element_size does not match dtype");
+  }
   if (cfg.hidden_act != "silu") throw std::runtime_error("only hidden_act=silu is supported");
   if (cfg.pretraining_tp != 1) throw std::runtime_error("pretraining_tp must equal 1");
   if (cfg.attention_bias) throw std::runtime_error("attention_bias=true is unsupported");
