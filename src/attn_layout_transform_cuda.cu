@@ -1,14 +1,16 @@
 #include "ops.h"
 #include "cuda_utils.cuh"
+#include <cuda_bf16.h>
 
 #include <stdexcept>
 #include <utility>
 
 namespace {
 
+template <typename TType>
 __global__ void layout_q_kernel(
-    const float* __restrict__ packed,
-    float* __restrict__ q,
+    const TType* __restrict__ packed,
+    TType* __restrict__ q,
     int B,
     int T,
     int QH,
@@ -34,10 +36,11 @@ __global__ void layout_q_kernel(
   q[idx] = packed[packed_idx];
 }
 
+template <typename TType>
 __global__ void layout_kv_kernel(
-    const float* __restrict__ packed,
-    float* __restrict__ k,
-    float* __restrict__ v,
+    const TType* __restrict__ packed,
+    TType* __restrict__ k,
+    TType* __restrict__ v,
     int B,
     int T,
     int QH,
@@ -97,33 +100,37 @@ QKV attn_layout_transform_cuda_forward(
     int head_dim) {
   validate_layout_inputs(packed_qkv, B, T, num_q_heads, num_kv_heads, head_dim);
 
-  Tensor q({B, num_q_heads, T, head_dim}, DeviceType::CUDA);
-  Tensor k({B, num_kv_heads, T, head_dim}, DeviceType::CUDA);
-  Tensor v({B, num_kv_heads, T, head_dim}, DeviceType::CUDA);
+  const DType dtype = packed_qkv.dtype();
+  Tensor q({B, num_q_heads, T, head_dim}, DeviceType::CUDA, dtype);
+  Tensor k({B, num_kv_heads, T, head_dim}, DeviceType::CUDA, dtype);
+  Tensor v({B, num_kv_heads, T, head_dim}, DeviceType::CUDA, dtype);
 
   constexpr int threads = 256;
   const long long q_total = static_cast<long long>(B) * num_q_heads * T * head_dim;
   const long long kv_total = static_cast<long long>(B) * num_kv_heads * T * head_dim;
 
-  layout_q_kernel<<<static_cast<int>((q_total + threads - 1) / threads), threads>>>(
-      packed_qkv.data(),
-      q.data(),
-      B,
-      T,
-      num_q_heads,
-      num_kv_heads,
-      head_dim);
+  if (dtype == DType::Float32) {
+    layout_q_kernel<float><<<static_cast<int>((q_total + threads - 1) / threads), threads>>>(
+        packed_qkv.data(), q.data(), B, T, num_q_heads, num_kv_heads, head_dim);
+  } else {
+    layout_q_kernel<__nv_bfloat16><<<static_cast<int>((q_total + threads - 1) / threads), threads>>>(
+        static_cast<const __nv_bfloat16*>(packed_qkv.raw_data()),
+        static_cast<__nv_bfloat16*>(q.raw_data()),
+        B, T, num_q_heads, num_kv_heads, head_dim);
+  }
   CHECK_CUDA(cudaGetLastError());
 
-  layout_kv_kernel<<<static_cast<int>((kv_total + threads - 1) / threads), threads>>>(
-      packed_qkv.data(),
-      k.data(),
-      v.data(),
-      B,
-      T,
-      num_q_heads,
-      num_kv_heads,
-      head_dim);
+  if (dtype == DType::Float32) {
+    layout_kv_kernel<float><<<static_cast<int>((kv_total + threads - 1) / threads), threads>>>(
+        packed_qkv.data(), k.data(), v.data(),
+        B, T, num_q_heads, num_kv_heads, head_dim);
+  } else {
+    layout_kv_kernel<__nv_bfloat16><<<static_cast<int>((kv_total + threads - 1) / threads), threads>>>(
+        static_cast<const __nv_bfloat16*>(packed_qkv.raw_data()),
+        static_cast<__nv_bfloat16*>(k.raw_data()),
+        static_cast<__nv_bfloat16*>(v.raw_data()),
+        B, T, num_q_heads, num_kv_heads, head_dim);
+  }
   CHECK_CUDA(cudaGetLastError());
 
   return QKV{std::move(q), std::move(k), std::move(v)};

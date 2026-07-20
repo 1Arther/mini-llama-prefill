@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "cuda_utils.cuh"
+#include "dtype_cuda.cuh"
 
 #include <cuda_runtime.h>
 
@@ -46,20 +47,20 @@ __device__ __forceinline__ float silu_device(float x) {
  *
  * 每个 thread 处理 1 个 float。
  */
+template <typename T>
 __global__ void swiglu_scalar_kernel(
-    const float* __restrict__ gate,
-    const float* __restrict__ up,
-    float* __restrict__ out,
+    const T* __restrict__ gate,
+    const T* __restrict__ up,
+    T* __restrict__ out,
     int64_t n) {
 
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   if (idx < n) {
-    const float g = gate[idx];
-    const float u = up[idx];
-
-    out[idx] = silu_device(g) * u;
+    const float g = load_as_float(gate, idx);
+    const float u = load_as_float(up, idx);
+    store_from_float(out, idx, silu_device(g) * u);
   }
 }
 
@@ -142,6 +143,9 @@ void validate_swiglu_inputs(
     throw std::runtime_error(
         "swiglu_cuda_forward: gate and up shapes must match");
   }
+  if (gate.dtype() != up.dtype()) {
+    throw std::runtime_error("swiglu_cuda_forward: input dtypes must match");
+  }
 }
 
 }  // namespace
@@ -164,7 +168,7 @@ Tensor swiglu_cuda_forward(
 
   validate_swiglu_inputs(gate, up);
 
-  Tensor out(gate.shape(), DeviceType::CUDA);
+  Tensor out(gate.shape(), DeviceType::CUDA, gate.dtype());
 
   const int64_t n = static_cast<int64_t>(gate.numel());
 
@@ -173,7 +177,7 @@ Tensor swiglu_cuda_forward(
   }
 
   const bool use_float4 =
-      n >= 4 &&
+      gate.dtype() == DType::Float32 && n >= 4 &&
       is_aligned_16(gate.data()) &&
       is_aligned_16(up.data()) &&
       is_aligned_16(out.data());
@@ -193,11 +197,15 @@ Tensor swiglu_cuda_forward(
     const int blocks = static_cast<int>(
         (n + kThreads - 1) / kThreads);
 
-    swiglu_scalar_kernel<<<blocks, kThreads>>>(
-        gate.data(),
-        up.data(),
-        out.data(),
-        n);
+    if (gate.dtype() == DType::Float32) {
+      swiglu_scalar_kernel<float><<<blocks, kThreads>>>(
+          gate.data(), up.data(), out.data(), n);
+    } else {
+      swiglu_scalar_kernel<__nv_bfloat16><<<blocks, kThreads>>>(
+          static_cast<const __nv_bfloat16*>(gate.raw_data()),
+          static_cast<const __nv_bfloat16*>(up.raw_data()),
+          static_cast<__nv_bfloat16*>(out.raw_data()), n);
+    }
   }
 
   CHECK_CUDA(cudaGetLastError());

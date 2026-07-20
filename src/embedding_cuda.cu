@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "cuda_utils.cuh"
+#include "dtype_cuda.cuh"
 
 #include <cuda_runtime.h>
 
@@ -7,10 +8,11 @@
 
 namespace {
 
+template <typename T>
 __global__ void embedding_lookup_kernel(
-    const float* __restrict__ weight,
+    const T* __restrict__ weight,
     const int32_t* __restrict__ token_ids,
-    float* __restrict__ output,
+    T* __restrict__ output,
     int num_tokens,
     int vocab_size,
     int hidden) {
@@ -25,15 +27,16 @@ __global__ void embedding_lookup_kernel(
 
   // Host runtime 已先做范围校验；这里仍保留边界保护，防止非法设备输入越界。
   if (token_id < 0 || token_id >= vocab_size) {
-    output[index] = 0.0f;
+    store_from_float(output, index, 0.0f);
     return;
   }
   output[index] = weight[static_cast<long long>(token_id) * hidden + column];
 }
 
+template <typename T>
 __global__ void copy_last_row_kernel(
-    const float* __restrict__ input,
-    float* __restrict__ output,
+    const T* __restrict__ input,
+    T* __restrict__ output,
     int rows,
     int hidden) {
   const int column = blockIdx.x * blockDim.x + threadIdx.x;
@@ -59,13 +62,19 @@ Tensor embedding_lookup_cuda_forward(
     throw std::runtime_error("embedding weight shape must be [vocab_size, hidden]");
   }
 
-  Tensor output({num_tokens, hidden}, DeviceType::CUDA);
+  Tensor output({num_tokens, hidden}, DeviceType::CUDA, embedding_weight.dtype());
   constexpr int threads = 256;
   const long long total = static_cast<long long>(num_tokens) * hidden;
   const int blocks = static_cast<int>((total + threads - 1) / threads);
-  embedding_lookup_kernel<<<blocks, threads>>>(
-      embedding_weight.data(), token_ids, output.data(),
-      num_tokens, vocab_size, hidden);
+  if (embedding_weight.dtype() == DType::Float32) {
+    embedding_lookup_kernel<float><<<blocks, threads>>>(
+        embedding_weight.data(), token_ids, output.data(),
+        num_tokens, vocab_size, hidden);
+  } else {
+    embedding_lookup_kernel<__nv_bfloat16><<<blocks, threads>>>(
+        static_cast<const __nv_bfloat16*>(embedding_weight.raw_data()), token_ids,
+        static_cast<__nv_bfloat16*>(output.raw_data()), num_tokens, vocab_size, hidden);
+  }
   CHECK_CUDA(cudaGetLastError());
   return output;
 }
@@ -77,10 +86,16 @@ Tensor last_row_cuda_forward(const Tensor& input) {
   }
   const int rows = input.shape()[0];
   const int hidden = input.shape()[1];
-  Tensor output({1, hidden}, DeviceType::CUDA);
+  Tensor output({1, hidden}, DeviceType::CUDA, input.dtype());
   constexpr int threads = 256;
-  copy_last_row_kernel<<<(hidden + threads - 1) / threads, threads>>>(
-      input.data(), output.data(), rows, hidden);
+  if (input.dtype() == DType::Float32) {
+    copy_last_row_kernel<float><<<(hidden + threads - 1) / threads, threads>>>(
+        input.data(), output.data(), rows, hidden);
+  } else {
+    copy_last_row_kernel<__nv_bfloat16><<<(hidden + threads - 1) / threads, threads>>>(
+        static_cast<const __nv_bfloat16*>(input.raw_data()),
+        static_cast<__nv_bfloat16*>(output.raw_data()), rows, hidden);
+  }
   CHECK_CUDA(cudaGetLastError());
   return output;
 }

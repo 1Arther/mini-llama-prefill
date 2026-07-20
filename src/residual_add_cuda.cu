@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "cuda_utils.cuh"
+#include "dtype_cuda.cuh"
 
 #include <cstdint>
 #include <stdexcept>
@@ -28,17 +29,18 @@ inline bool is_aligned_16(const void* ptr) {
  *
  * out[i] = a[i] + b[i]
  */
+template <typename T>
 __global__ void residual_add_scalar_kernel(
-    const float* __restrict__ a,
-    const float* __restrict__ b,
-    float* __restrict__ out,
+    const T* __restrict__ a,
+    const T* __restrict__ b,
+    T* __restrict__ out,
     int64_t n) {
 
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   if (idx < n) {
-    out[idx] = a[idx] + b[idx];
+    store_from_float(out, idx, load_as_float(a, idx) + load_as_float(b, idx));
   }
 }
 
@@ -109,6 +111,9 @@ void validate_residual_add_inputs(
     throw std::runtime_error(
         "residual_add: input shapes must match");
   }
+  if (a.dtype() != b.dtype()) {
+    throw std::runtime_error("residual_add: input dtypes must match");
+  }
 }
 
 }  // namespace
@@ -131,7 +136,7 @@ Tensor residual_add_cuda_forward(
 
   validate_residual_add_inputs(a, b);
 
-  Tensor out(a.shape(), DeviceType::CUDA);
+  Tensor out(a.shape(), DeviceType::CUDA, a.dtype());
 
   const int64_t n = static_cast<int64_t>(a.numel());
 
@@ -140,7 +145,7 @@ Tensor residual_add_cuda_forward(
   }
 
   const bool use_vec4 =
-      n >= 4 &&
+      a.dtype() == DType::Float32 && n >= 4 &&
       is_aligned_16(a.data()) &&
       is_aligned_16(b.data()) &&
       is_aligned_16(out.data());
@@ -159,11 +164,15 @@ Tensor residual_add_cuda_forward(
     const int blocks = static_cast<int>(
         (n + kThreads - 1) / kThreads);
 
-    residual_add_scalar_kernel<<<blocks, kThreads>>>(
-        a.data(),
-        b.data(),
-        out.data(),
-        n);
+    if (a.dtype() == DType::Float32) {
+      residual_add_scalar_kernel<float><<<blocks, kThreads>>>(
+          a.data(), b.data(), out.data(), n);
+    } else {
+      residual_add_scalar_kernel<__nv_bfloat16><<<blocks, kThreads>>>(
+          static_cast<const __nv_bfloat16*>(a.raw_data()),
+          static_cast<const __nv_bfloat16*>(b.raw_data()),
+          static_cast<__nv_bfloat16*>(out.raw_data()), n);
+    }
   }
 
   CHECK_CUDA(cudaGetLastError());
