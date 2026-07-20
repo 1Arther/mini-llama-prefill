@@ -31,9 +31,10 @@ KVCache::KVCache(
     int num_kv_heads,
     int max_seq_len,
     int head_dim,
-    DeviceType device)
-    : key_(checked_cache_shape(batch, num_kv_heads, max_seq_len, head_dim), device),
-      value_(checked_cache_shape(batch, num_kv_heads, max_seq_len, head_dim), device),
+    DeviceType device,
+    DType dtype)
+    : key_(checked_cache_shape(batch, num_kv_heads, max_seq_len, head_dim), device, dtype),
+      value_(checked_cache_shape(batch, num_kv_heads, max_seq_len, head_dim), device, dtype),
       batch_(batch),
       num_kv_heads_(num_kv_heads),
       max_seq_len_(max_seq_len),

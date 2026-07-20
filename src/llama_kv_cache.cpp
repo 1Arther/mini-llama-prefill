@@ -8,14 +8,15 @@ LlamaKVCache::LlamaKVCache(
     int num_kv_heads,
     int max_seq_len,
     int head_dim,
-    DeviceType device)
+    DeviceType device,
+    DType dtype)
     : max_seq_len_(max_seq_len) {
   if (num_layers <= 0) {
     throw std::runtime_error("LlamaKVCache num_layers must be positive");
   }
   layers_.reserve(static_cast<size_t>(num_layers));
   for (int i = 0; i < num_layers; ++i) {
-    layers_.emplace_back(batch, num_kv_heads, max_seq_len, head_dim, device);
+    layers_.emplace_back(batch, num_kv_heads, max_seq_len, head_dim, device, dtype);
   }
 }
 

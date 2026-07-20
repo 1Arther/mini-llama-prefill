@@ -78,7 +78,8 @@ DecodeAttentionWorkspace::DecodeAttentionWorkspace(
     int max_seq_len,
     int head_dim,
     int min_split_size,
-    DeviceType device)
+    DeviceType device,
+    DType activation_dtype)
     : scores_(scores_shape(batch, num_q_heads, max_seq_len, head_dim, min_split_size), device),
       probs_(scores_shape(batch, num_q_heads, max_seq_len, head_dim, min_split_size), device),
       partial_max_(partial_shape(batch, num_q_heads, max_seq_len, head_dim, min_split_size), device),
@@ -90,7 +91,8 @@ DecodeAttentionWorkspace::DecodeAttentionWorkspace(
       head_dim_(head_dim),
       max_num_splits_(checked_max_num_splits(
           batch, num_q_heads, max_seq_len, head_dim, min_split_size)),
-      min_split_size_(min_split_size) {}
+      min_split_size_(min_split_size),
+      activation_dtype_(activation_dtype) {}
 
 Tensor& DecodeAttentionWorkspace::scores() { return scores_; }
 Tensor& DecodeAttentionWorkspace::probs() { return probs_; }
@@ -110,3 +112,4 @@ int DecodeAttentionWorkspace::max_seq_len() const { return max_seq_len_; }
 int DecodeAttentionWorkspace::head_dim() const { return head_dim_; }
 int DecodeAttentionWorkspace::max_num_splits() const { return max_num_splits_; }
 int DecodeAttentionWorkspace::min_split_size() const { return min_split_size_; }
+DType DecodeAttentionWorkspace::activation_dtype() const { return activation_dtype_; }
